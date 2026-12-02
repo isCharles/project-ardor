@@ -118,7 +118,7 @@ def stop(proc):
         if proc.poll() is None:
             proc.kill()
     proc.wait(timeout=5)
-    for handle in (proc.stdin, proc.stdout):
+    for handle in (proc.stdin, proc.stdout, proc.stderr):
         if handle:
             handle.close()
 
