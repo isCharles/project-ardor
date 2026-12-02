@@ -1,0 +1,401 @@
+"""Loopback OpenAI-compatible adapter for deployment-configured Ardor routes."""
+import hmac
+import http.client
+import json
+import os
+import queue
+import select
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+MODELS = ("workbuddy", "codex", "qoder")
+FREE_MODEL = "hy4flash-free"
+LIMIT = 512 * 1024
+
+
+class Failure(Exception):
+    def __init__(self, code, status=502):
+        self.code = code
+        self.status = status
+
+
+def setting(name):
+    value = os.environ.get("ARDOR_BRIDGE_" + name)
+    if not value:
+        raise Failure("route_not_configured", 503)
+    return value
+
+
+def workbuddy(messages, output_format, _alive):
+    url = urlsplit(setting("WORKBUDDY_URL"))
+    if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port
+            or url.path != "/v1" or url.username or url.query or url.fragment):
+        raise Failure("invalid_workbuddy_url", 503)
+    headers = {"Authorization": "Bearer " + setting("WORKBUDDY_KEY"),
+               "Content-Type": "application/json"}
+    body = {"model": FREE_MODEL, "messages": messages, "stream": False}
+    if output_format:
+        body["response_format"] = {"type": "json_object"}
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=90)
+    try:
+        connection.request("POST", "/v1/chat/completions", json.dumps(body), headers)
+        reply = connection.getresponse()
+        if reply.status == 429:
+            raise Failure("workbuddy_rate_limited", 429)
+        if reply.status in (401, 403):
+            raise Failure("workbuddy_auth_required", 503)
+        if reply.status != 200:
+            raise Failure("workbuddy_upstream_failed", 503 if reply.status >= 500 else 502)
+        data = decode(reply.read(LIMIT + 1))
+    finally:
+        connection.close()
+    if data.get("model") != FREE_MODEL:
+        raise Failure("unexpected_workbuddy_model")
+    try:
+        choice = data["choices"][0]
+        if choice.get("finish_reason") != "stop":
+            raise Failure("incomplete_workbuddy_response")
+        return choice["message"]["content"], FREE_MODEL, data.get("usage")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise Failure("invalid_workbuddy_response") from exc
+
+
+def decode(raw):
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (ValueError, UnicodeError):
+        pass
+    raise Failure("invalid_json")
+
+
+def usage(raw, input_key, output_key):
+    if not isinstance(raw, dict):
+        return None
+    a, b = raw.get(input_key), raw.get(output_key)
+    if any(type(n) is not int or n < 0 for n in (a, b)) or a + b == 0:
+        return None
+    return {"prompt_tokens": a, "completion_tokens": b, "total_tokens": a + b}
+
+
+def private_env():
+    names = ("SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE", "HOME",
+             "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "LANG")
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def spawn(argv, cwd, env):
+    try:
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                encoding="utf-8", errors="strict",
+                                start_new_session=os.name != "nt",
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    except OSError as exc:
+        raise Failure("cli_start_failed", 503) from exc
+
+
+def stop(proc):
+    if proc.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=5, check=False,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+        if proc.poll() is None:
+            proc.kill()
+    proc.wait(timeout=5)
+    for handle in (proc.stdin, proc.stdout):
+        if handle:
+            handle.close()
+
+
+def check(deadline, alive):
+    if not alive():
+        raise Failure("client_disconnected", 499)
+    if time.monotonic() >= deadline:
+        raise Failure("model_timeout", 504)
+
+
+def instructions(messages, output_format):
+    transcript = json.dumps(messages, ensure_ascii=False)
+    suffix = " Return one JSON object without Markdown." if output_format else ""
+    return ("Respond to this chat transcript according to its message roles. "
+            "Answer in text. Do not use tools, access files, or browse." + suffix + "\n" + transcript)
+
+
+class Rpc:
+    def __init__(self, proc, alive):
+        self.proc = proc
+        self.alive = alive
+        self.deadline = time.monotonic() + 95
+        self.messages = queue.Queue(maxsize=256)
+        self.ident = 0
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            for line in self.proc.stdout:
+                self.messages.put(decode(line), timeout=1)
+        except (Failure, OSError, UnicodeError, ValueError, queue.Full):
+            pass
+
+    def send(self, method, params, ident=None):
+        data = {"method": method, "params": params}
+        if ident is not None:
+            data["id"] = ident
+        try:
+            self.proc.stdin.write(json.dumps(data) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise Failure("cli_exited") from exc
+
+    def next(self):
+        while True:
+            check(self.deadline, self.alive)
+            try:
+                return self.messages.get(timeout=0.15)
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    raise Failure("cli_exited")
+
+    def call(self, method, params):
+        self.ident += 1
+        self.send(method, params, self.ident)
+        deferred = []
+        while True:
+            event = self.next()
+            if event.get("id") == self.ident and "method" not in event:
+                self.pending = deferred
+                if "error" in event:
+                    raise Failure("codex_rpc_failed")
+                return event.get("result", {})
+            if "id" in event and "method" in event:
+                raise Failure("unexpected_codex_tool")
+            deferred.append(event)
+
+
+def codex(messages, output_format, alive):
+    env = private_env()
+    home = Path(setting("CODEX_HOME")).resolve()
+    if home == (Path.home() / ".codex").resolve() or not home.is_dir():
+        raise Failure("dedicated_codex_home_required", 503)
+    config = home / "config.toml"
+    if config.exists() and tomllib.loads(config.read_text(encoding="utf-8")):
+        raise Failure("codex_home_config_must_be_empty", 503)
+    env["CODEX_HOME"] = str(home)
+    model = setting("CODEX_MODEL")
+    with tempfile.TemporaryDirectory(prefix="ardor-codex-") as cwd:
+        proc = spawn([setting("CODEX_EXE"), "app-server", "-c", 'sandbox_mode="read-only"',
+                      "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+                      "-c", "features.shell_tool=false", "-c", "features.skip_host_skill_discovery=true",
+                      "-c", "features.omit_skill_descriptions=true"], cwd, env)
+        rpc = Rpc(proc, alive)
+        thread_id = turn_id = None
+        finished_turn = False
+        try:
+            rpc.call("initialize", {"clientInfo": {"name": "ardor_model_bridge", "version": "1"},
+                                    "capabilities": {"experimentalApi": True}})
+            rpc.send("initialized", {})
+            account = rpc.call("account/read", {})
+            if not account.get("account"):
+                raise Failure("codex_login_required", 503)
+            thread = rpc.call("thread/start", {"model": model, "cwd": cwd, "ephemeral": True,
+                                              "sandbox": "read-only", "approvalPolicy": "never",
+                                              "dynamicTools": []})
+            sandbox = thread.get("sandbox", {})
+            if sandbox.get("type") != "readOnly" or sandbox.get("networkAccess", False):
+                raise Failure("codex_sandbox_unverified", 503)
+            thread_id = thread["thread"]["id"]
+            turn = rpc.call("turn/start", {"threadId": thread_id, "input": [
+                {"type": "text", "text": instructions(messages, output_format), "text_elements": []}]})
+            turn_id = turn["turn"]["id"]
+            pending = iter(rpc.pending)
+            parts = []
+            tokens = None
+            while True:
+                event = next(pending, None) or rpc.next()
+                method, params = event.get("method"), event.get("params", {})
+                if "id" in event:
+                    raise Failure("unexpected_codex_tool")
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item", {})
+                    if item.get("type") not in ("userMessage", "agentMessage", "reasoning", "plan"):
+                        raise Failure("unexpected_codex_tool")
+                    if method == "item/completed" and item.get("type") == "agentMessage":
+                        parts.append(item.get("text", ""))
+                elif method == "thread/tokenUsage/updated":
+                    tokens = usage(params.get("tokenUsage", {}).get("last"), "inputTokens", "outputTokens")
+                elif method == "turn/completed":
+                    finished = params.get("turn", {})
+                    if finished.get("id") != turn_id:
+                        continue
+                    finished_turn = True
+                    if finished.get("status") != "completed":
+                        raise Failure("codex_turn_failed")
+                    return "\n".join(parts), thread.get("model", model), tokens
+        finally:
+            if thread_id and turn_id and not finished_turn and proc.poll() is None:
+                try:
+                    rpc.send("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, rpc.ident + 1)
+                except Failure:
+                    pass
+            stop(proc)
+
+
+def qoder(messages, output_format, alive):
+    # The deployment launcher must provide a separately authorized, restricted Qoder identity.
+    # It owns the OS isolation and passes these arguments to the pinned Qoder CLI.
+    launcher, model = setting("QODER_ISOLATED_EXE"), setting("QODER_MODEL")
+    with tempfile.TemporaryDirectory(prefix="ardor-qoder-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="ardor-qoder-config-") as cfg_dir:
+            empty = Path(cfg_dir) / "mcp.json"
+            empty.write_text('{"mcpServers":{}}', encoding="utf-8")
+            proc = spawn([launcher, "-p", "--input-format", "text", "--output-format", "json",
+                          "-m", model, "--tools", "", "--max-turns", "2",
+                          "--mcp-config", str(empty), "--strict-mcp-config",
+                          "--disallowed-tools", "mcp_list,mcp_get,mcp_call", "-w", cwd], cwd, private_env())
+            deadline = time.monotonic() + 95
+            try:
+                first = True
+                while True:
+                    check(deadline, alive)
+                    try:
+                        out, _ = proc.communicate(instructions(messages, output_format) if first else None,
+                                                  timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        first = False
+                data = decode(out)
+                if proc.returncode or data.get("is_error"):
+                    error = str(data.get("result", "")).lower()
+                    if any(s in error for s in ("quota", "rate limit", "credit", "429")):
+                        raise Failure("qoder_rate_limited", 429)
+                    raise Failure("qoder_cli_failed")
+                return data.get("result"), model, usage(data.get("usage"), "input_tokens", "output_tokens")
+            finally:
+                stop(proc)
+
+
+ADAPTERS = dict(zip(MODELS, (workbuddy, codex, qoder)))
+
+
+def complete(body, alive):
+    route = body.get("model")
+    if not isinstance(route, str) or route not in ADAPTERS:
+        raise Failure("unknown_model", 404)
+    messages = body.get("messages")
+    if (not isinstance(messages, list) or not messages
+            or any(not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant", "developer")
+                   or not isinstance(m.get("content"), str) for m in messages)
+            or body.get("tools") or body.get("functions") or body.get("tool_choice") not in (None, "none")):
+        raise Failure("text_only_route", 400)
+    if body.get("stream"):
+        raise Failure("streaming_not_supported", 400)
+    fmt = body.get("response_format") or {}
+    if not isinstance(fmt, dict) or fmt.get("type") not in (None, "text", "json_object"):
+        raise Failure("response_format_not_supported", 400)
+    structured = fmt.get("type") == "json_object"
+    text, model, tokens = ADAPTERS[route](messages, structured, alive)
+    if not isinstance(text, str) or not text.strip():
+        raise Failure("empty_response")
+    if structured:
+        decode(text)
+    out = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
+           "created": int(time.time()), "model": route + "/" + model,
+           "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                        "finish_reason": "stop"}]}
+    if route == "workbuddy":
+        tokens = usage(tokens, "prompt_tokens", "completion_tokens")
+    if tokens is not None:
+        out["usage"] = tokens
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def alive(self):
+        readable, _, _ = select.select([self.connection], [], [], 0)
+        return not readable or bool(self.connection.recv(1, socket.MSG_PEEK))
+
+    def send_json(self, status, data):
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        route = "unresolved"
+        try:
+            self.connection.settimeout(10)
+            if self.path != "/v1/chat/completions":
+                raise Failure("not_found", 404)
+            supplied = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(supplied, ("Bearer " + self.server.token).encode()):
+                raise Failure("unauthorized", 401)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError as exc:
+                raise Failure("invalid_length", 400) from exc
+            if not 0 < length <= LIMIT:
+                raise Failure("invalid_length", 413)
+            try:
+                body = decode(self.rfile.read(length))
+            except Failure as exc:
+                raise Failure(exc.code, 400) from exc
+            model = body.get("model")
+            if isinstance(model, str) and model in MODELS:
+                route = model
+            if not self.server.capacity.acquire(blocking=False):
+                raise Failure("bridge_busy", 429)
+            try:
+                result = complete(body, self.alive)
+            finally:
+                self.server.capacity.release()
+            self.send_json(200, result)
+            print(f"route={route} status=200 usage={'known' if 'usage' in result else 'unknown'}", flush=True)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                exc = Failure("model_timeout", 504)
+            if not isinstance(exc, Failure):
+                exc = Failure("bridge_failure")
+            print(f"route={route} status={exc.status} code={exc.code}", flush=True)
+            if exc.status != 499:
+                try:
+                    self.send_json(exc.status, {"error": {"code": exc.code, "message": exc.code}})
+                except OSError:
+                    pass
+
+
+def main():
+    token = setting("TOKEN")
+    if len(token) < 24:
+        raise SystemExit("Use a dedicated bridge token of at least 24 characters")
+    address = "127.0.0.1"
+    port = int(os.environ.get("ARDOR_BRIDGE_PORT", "18767"))
+    with ThreadingHTTPServer((address, port), Handler) as server:
+        server.token = token
+        server.capacity = threading.BoundedSemaphore(2)
+        print(f"Ardor model bridge listening on {address}:{port}", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

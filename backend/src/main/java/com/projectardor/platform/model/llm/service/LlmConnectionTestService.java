@@ -43,9 +43,10 @@ public class LlmConnectionTestService {
                 config,
                 "你是 API 连通性测试助手。请用一句简短中文回答。",
                 "回复：连接成功");
-        toolCallingProbe.verify(config, userId);
+        boolean textOnly = LlmConfigService.isLocalBridge(config);
+        if (!textOnly) toolCallingProbe.verify(config, userId);
         long latencyMs = (System.nanoTime() - startedAt) / 1_000_000;
         return new LlmConnectionTestResponse(
-                true, config.provider(), result.model(), latencyMs, "连接成功，Tool Calling 可用");
+                true, config.provider(), result.model(), latencyMs, textOnly ? "文本连接成功，未启用工具调用" : "连接成功，Tool Calling 可用");
     }
 }

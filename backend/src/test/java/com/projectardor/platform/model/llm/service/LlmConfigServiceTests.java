@@ -55,4 +55,28 @@ class LlmConfigServiceTests {
         assertThat(response.personalOverride()).isTrue();
         assertThat(response.model()).isEqualTo("personal-model");
     }
+    @Test
+    void localAliasUsesOnlyTheDeploymentEndpointAndAnExplicitCredential() {
+        var local = new LlmConfigService(repository, cipher, new ExternalBaseUrlPolicy(false), systemConfigService);
+        org.springframework.test.util.ReflectionTestUtils.setField(local,
+                "localBridgeUrl", "http://host.docker.internal:18767/v1");
+        String selector = "https://ardor-local.invalid/v1";
+        UUID userId = UUID.randomUUID();
+        for (String model : java.util.List.of("workbuddy", "codex", "qoder")) {
+            var config = local.runtimeConfigForTest(userId,
+                    new com.projectardor.platform.model.llm.web.LlmConfigUpdateRequest(
+                            LlmProvider.OPENAI_COMPATIBLE, selector, model, "test-bridge-key"));
+            assertThat(config.baseUrl()).isEqualTo("http://host.docker.internal:18767/v1");
+            assertThat(config.model()).isEqualTo(model);
+            assertThat(LlmConfigService.isLocalBridge(config)).isTrue();
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> local.runtimeConfigForTest(userId,
+                new com.projectardor.platform.model.llm.web.LlmConfigUpdateRequest(
+                        LlmProvider.OPENAI_COMPATIBLE, "http://127.0.0.1:9999/v1", "codex", "fixture")))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> local.runtimeConfigForTest(userId,
+                new com.projectardor.platform.model.llm.web.LlmConfigUpdateRequest(
+                        LlmProvider.OPENAI_COMPATIBLE, selector, "codex", null)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

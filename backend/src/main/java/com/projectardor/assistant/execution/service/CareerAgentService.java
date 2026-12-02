@@ -81,6 +81,7 @@ public class CareerAgentService {
         store.requireActive(userId, request.conversationId());
         resolveContexts(userId, request.contextType(), request.contextId(), request.contextReferences());
         var runtimeConfig = modelCatalog.resolve(userId, request.modelChoice()).config();
+        requireToolRoute(runtimeConfig);
         if (!request.imageIds().isEmpty()) {
             AgentImageModelPolicy.requireSupport(runtimeConfig);
             images.requireOwned(userId, request.imageIds());
@@ -299,6 +300,7 @@ public class CareerAgentService {
             }
             acquired = true;
             var runtimeConfig = modelCatalog.resolve(userId, modelChoice).config();
+            requireToolRoute(runtimeConfig);
             if (!imageIds.isEmpty()) AgentImageModelPolicy.requireSupport(runtimeConfig);
             List<Content> userContents = imageIds.isEmpty() ? List.of(TextContent.from(agentInput))
                     : images.contents(userId, agentInput, imageIds);
@@ -462,6 +464,7 @@ public class CareerAgentService {
             }
             acquired = true;
             var runtimeConfig = modelCatalog.resolve(userId, modelChoice).config();
+            requireToolRoute(runtimeConfig);
             if (!imageIds.isEmpty()) AgentImageModelPolicy.requireSupport(runtimeConfig);
             List<Content> userContents = imageIds.isEmpty() ? List.of(TextContent.from(agentInput))
                     : images.contents(userId, agentInput, imageIds);
@@ -807,6 +810,12 @@ public class CareerAgentService {
         usageTokens.record(userId, com.projectardor.platform.usage.UsageFeature.AGENT_CHAT, requestId,
                 (int) Math.min(Integer.MAX_VALUE, tracer.inputTokens()),
                 (int) Math.min(Integer.MAX_VALUE, tracer.outputTokens()), model == null ? tracer.model() : model);
+    }
+
+    private static void requireToolRoute(LlmConfigService.LlmRuntimeConfig config) {
+        if (LlmConfigService.isLocalBridge(config)) {
+            throw new IllegalArgumentException("当前模型仅支持文本和结构化生成，请为 Agent 选择已支持工具调用的模型");
+        }
     }
 
     private AgentContextBuilder.Prepared buildContext(UUID userId, UUID conversationId, String message, String currentInput,

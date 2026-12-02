@@ -1,0 +1,74 @@
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import server
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.body = {"model": "codex", "messages": [{"role": "user", "content": "Synthetic"}]}
+
+    def test_tools_and_stream_are_rejected_before_dispatch(self):
+        with patch.dict(server.ADAPTERS, codex=lambda *_: self.fail("dispatched")):
+            for field in ({"tools": [{"type": "function"}]}, {"stream": True},
+                          {"messages": [{"role": "tool", "content": "result"}]}):
+                with self.assertRaises(server.Failure) as result:
+                    server.complete(self.body | field, lambda: True)
+                self.assertEqual(result.exception.status, 400)
+
+    def test_text_json_and_unknown_usage(self):
+        with patch.dict(server.ADAPTERS, codex=lambda *_: ('{"ok":true}', "fixture", None)):
+            result = server.complete(self.body | {"response_format": {"type": "json_object"}}, lambda: True)
+        self.assertEqual(result["model"], "codex/fixture")
+        self.assertNotIn("usage", result)
+        self.assertTrue(json.loads(result["choices"][0]["message"]["content"])["ok"])
+
+    def test_bad_json_and_empty_result(self):
+        body = self.body | {"response_format": {"type": "json_object"}}
+        for raw, code in (("bad", "invalid_json"), ("  ", "empty_response")):
+            with patch.dict(server.ADAPTERS, codex=lambda *_: (raw, "fixture", None)):
+                with self.assertRaisesRegex(server.Failure, code):
+                    server.complete(body, lambda: True)
+
+    def test_workbuddy_has_one_fixed_route_and_checks_identity(self):
+        body = self.body | {"model": "workbuddy"}
+        env = {"ARDOR_BRIDGE_WORKBUDDY_URL": "http://127.0.0.1:58721/v1",
+               "ARDOR_BRIDGE_WORKBUDDY_KEY": "mock-only"}
+        with patch.dict(os.environ, env), patch.object(server.http.client, "HTTPConnection") as factory:
+            conn = factory.return_value
+            reply = conn.getresponse.return_value
+            reply.status = 429
+            with self.assertRaisesRegex(server.Failure, "workbuddy_rate_limited"):
+                server.complete(body, lambda: True)
+            request = conn.request.call_args
+            self.assertEqual(json.loads(request.args[2])["model"], "hy4flash-free")
+            self.assertEqual(conn.request.call_count, 1)
+            reply.status = 200
+            reply.read.return_value = b'{"model":"paid-model"}'
+            with self.assertRaisesRegex(server.Failure, "unexpected_workbuddy_model"):
+                server.complete(body, lambda: True)
+
+    def test_exit_timeout_and_cancellation_cleanup(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            for script, alive, elapsed, expected in (
+                    ("import sys; sys.exit(3)", True, 5, "cli_exited"),
+                    ("import time; time.sleep(20)", True, 0, "model_timeout"),
+                    ("import time; time.sleep(20)", False, 5, "client_disconnected")):
+                proc = server.spawn([sys.executable, "-c", script], cwd, server.private_env())
+                rpc = server.Rpc(proc, lambda: alive)
+                rpc.deadline = time.monotonic() + elapsed
+                try:
+                    with self.assertRaisesRegex(server.Failure, expected):
+                        rpc.next()
+                finally:
+                    server.stop(proc)
+                self.assertIsNotNone(proc.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()
