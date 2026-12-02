@@ -8,13 +8,15 @@ if (process.env.ARDOR_ACCEPTANCE_DISPOSABLE_DB !== "true") {
 const base = new URL(process.env.ARDOR_CANDIDATE_URL);
 assert.ok(["localhost", "127.0.0.1"].includes(base.hostname));
 const model = process.argv[2];
+const chat = process.argv[3] === "--chat";
+assert.ok(process.argv.length === 3 || (process.argv.length === 4 && chat));
 assert.ok(["workbuddy", "codex", "qoder"].includes(model));
 const apiKey = process.env.ARDOR_BRIDGE_TOKEN;
 assert.ok(apiKey, "Set the dedicated bridge token securely in the environment");
 
 const cookies = new Map();
-async function request(path, method = "GET", body, expected = 200) {
-    const headers = {};
+async function request(path, method = "GET", body, expected = 200, accept = "application/json") {
+    const headers = { Accept: accept };
     if (method !== "GET") {
         const csrf = await request("/api/auth/csrf");
         headers[csrf.headerName] = csrf.token;
@@ -31,7 +33,7 @@ async function request(path, method = "GET", body, expected = 200) {
     }
     assert.equal(response.status, expected, `${method} ${path}: HTTP ${response.status}`);
     const raw = await response.text();
-    return raw ? JSON.parse(raw) : null;
+    return accept === "text/event-stream" ? raw : raw ? JSON.parse(raw) : null;
 }
 
 const id = randomUUID();
@@ -43,6 +45,34 @@ const probe = await request("/api/settings/llm/test", "POST", config);
 assert.ok(probe.model.startsWith(model + "/"), "Unexpected provider identity");
 if (model === "workbuddy") assert.equal(probe.model, "workbuddy/hy4flash-free");
 await request("/api/settings/llm", "PUT", config);
+if (chat) {
+    const options = await request("/api/agent/models");
+    const selected = options.find((option) => option.id === "PRIMARY");
+    assert.ok(selected?.available && selected.textOnly, "Local route is unavailable for text chat");
+    const requestId = randomUUID();
+    const marker = "ARDOR-" + randomUUID().slice(0, 8).toUpperCase();
+    const raw = await request("/api/agent/messages/stream", "POST", {
+        requestId, reasoningDepth: "AUTO", modelChoice: selected.id,
+        message: "Reply with only this code, without punctuation: " + marker,
+    }, 200, "text/event-stream");
+    const events = raw.replaceAll("\r\n", "\n").trim().split("\n\n").flatMap((frame) => {
+        const data = frame.split("\n").filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart()).join("\n");
+        return data ? [JSON.parse(data)] : [];
+    });
+    const failure = events.find((event) => event.type === "error");
+    assert.ok(!failure, "Chat failed: " + (failure?.errorCode ?? "unknown"));
+    assert.ok(!events.some((event) => event.type.startsWith("tool_") || event.type === "confirm"),
+        "Text-only chat invoked a business tool");
+    const answer = events.findLast((event) => event.type === "done");
+    assert.ok(answer?.messageId && answer.content.trim() === marker, "Expected completed fixture response");
+    const run = await request("/api/agent/runs/" + requestId);
+    assert.equal(run.status, "COMPLETED");
+    assert.equal(run.assistantMessageId, answer.messageId);
+    console.log(JSON.stringify({ model: probe.model, modelChoice: selected.id, requestId,
+        conversationId: answer.conversationId, status: run.status }));
+    process.exit(0);
+}
 const opportunity = await request("/api/opportunities", "POST", {
     company: "Fictional Orbit Workshop", targetRole: "Backend Developer",
 }, 201);

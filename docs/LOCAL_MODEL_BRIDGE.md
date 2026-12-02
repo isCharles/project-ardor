@@ -28,6 +28,7 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 - 本地合同测试：python -m unittest discover -s scripts/model-bridge -v
 - Java 聚焦测试（在 backend 执行）：mvn -q '-Dtest=LlmConfigServiceTests,CompatibleLlmGatewayTests' test
 - 真实候选业务验证：在隔离栈设置 ARDOR_ACCEPTANCE_DISPOSABLE_DB=true、ARDOR_CANDIDATE_URL 与 ARDOR_BRIDGE_TOKEN，执行 node scripts/model-bridge/recap-smoke.mjs workbuddy。其余两路更换末尾别名。脚本新建合成账户，检查文本连接、真实后端标识、纪要生成和确认后的复盘读回。随后在同一候选账户的“面试记录”打开复盘核对界面显示。只在取得候选凭据和调用授权后运行。
+- 真实聊天验收：使用同一候选变量执行 node scripts/model-bridge/recap-smoke.mjs workbuddy --chat，也可将路由改为已启用并授权的 codex 或 qoder。脚本会核验模型身份、文本模型选项、回复内容、无业务工具事件及持久化运行终态。
 - 已观察到临时 Docker 容器访问 http://host.docker.internal:18767/v1/chat/completions 返回桥接的 HTTP 401，证明网络可达，尚未证明真实模型调用。
 
 2026-12-02 候选验证：独立 Docker 数据库和 Redis 已启动，前端 13092、后端 18092。通过候选前端运行复盘冒烟脚本时，实际后端使用 HTTP chunked 请求，修复后桥接明确返回 workbuddy / route_not_configured。未加载上游密钥，因此尚未进行真实生成或复盘页面验收。
@@ -35,3 +36,5 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 2026-12-02 WorkBuddy 实际验收：桥接固定向 mix2api 请求 cn/hy4flash-free 并校验响应模型，Ardor 侧显示 workbuddy/hy4flash-free。合成记录完成纪要生成、确认、复盘生成和页面详情读回，共 1 道题。网关按 Ardor Key 记录 4 次成功请求（含诊断探针），均为 hy4-flash-free、0.00 积分。工具调用、原生流式和远端取消尚未验收。
 
 候选聊天验收：在现有合成账户的聊天输入框选择 WorkBuddy HY4 Flash Free，收到并读回合成回复。Codex、Qoder 在菜单中标为未配置。使用非默认前端端口时，将前端的精确来源加入 ARDOR_API_ALLOWED_ORIGINS，例如 http://127.0.0.1:13092。
+
+Codex 候选预检：专用目录尚未登录，真实适配器返回 codex_login_required。独立启动 app-server 并创建无推理的临时线程，返回 gpt-6.2-sol、readOnly、networkAccess=false，退出后子进程已清理。
