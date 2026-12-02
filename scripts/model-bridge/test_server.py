@@ -81,6 +81,23 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(server.Failure, "unexpected_workbuddy_model"):
                 server.complete(body, lambda: True)
 
+    def test_qoder_container_requires_internal_network_and_keeps_workdir_read_only(self):
+        env = {"ARDOR_BRIDGE_QODER_DOCKER_NETWORK": "private-models",
+               "ARDOR_BRIDGE_QODER_DOCKER_AUTH_VOLUME": "qoder-auth",
+               "ARDOR_BRIDGE_QODER_DOCKER_PROXY": "http://egress:3128",
+               "ARDOR_BRIDGE_QODER_DOCKER_IMAGE": "qoder-fixture:local"}
+        with patch.dict(os.environ, env), patch.object(server.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "false"
+            with self.assertRaisesRegex(server.Failure, "qoder_network_unverified"):
+                server.qoder_container("docker", "request")
+            run.return_value.stdout = "true"
+            command = server.qoder_container("docker", "request")
+            self.assertIn("--read-only", command)
+            self.assertIn("no-new-privileges", command)
+            self.assertIn("type=volume,source=qoder-auth,target=/qoder-auth", command)
+            self.assertFalse(any("docker.sock" in argument for argument in command))
+
     def test_exit_timeout_and_cancellation_cleanup(self):
         with tempfile.TemporaryDirectory() as cwd:
             for script, alive, elapsed, expected in (

@@ -17,6 +17,12 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 
 部署参数 APP_MODEL_LOCAL_BRIDGE_CHAT_MODELS 以逗号分隔启用聊天模型，默认只有 workbuddy。先完成相应账号授权和隔离验收，再启用 codex 或 qoder。桥接拒绝工具和图片输入。聊天使用 SSE 兼容封装，在上游完整生成后一次返回，不报告为原生增量流式。结构化请求可使用 response_format=json_object，桥接校验结果为 JSON 对象。Ardor 原有复盘入口继续用业务解析器检查字段。CLI 路由在断开或超时后终止进程，Windows 使用 taskkill /T。真实 CLI 的进程树清理、上游远端取消及用量均待验证。缺失的用量不写入 usage，日志标记 unknown。
 
+## Qoder 容器候选
+
+候选环境可用 Docker 代替宿主启动器。设置 ARDOR_BRIDGE_QODER_DOCKER_EXE、ARDOR_BRIDGE_QODER_DOCKER_IMAGE、ARDOR_BRIDGE_QODER_DOCKER_NETWORK、ARDOR_BRIDGE_QODER_DOCKER_AUTH_VOLUME、ARDOR_BRIDGE_QODER_DOCKER_PROXY 与 ARDOR_BRIDGE_QODER_MODEL。镜像入口是 Qoder CN CLI；预先准备只给 Ardor 使用的登录卷，并在同一卷中走官方登录。Docker 网络必须为 internal，推理只能通过单独的、限定 Qoder 官方服务域名的代理。使用专用候选镜像和网络，切勿接入通用代理或挂载现有工作区。每次请求创建独立非 root 容器，以只读工作区启动，工具、继承 MCP 和会话持久化均关闭。
+
+候选探针已验证 CLI 1.1.90、非 root、只读工作区、无宿主挂载、官方 API HTTP 200、其他域名和环回地址被拒、直接出站不可达。未登录时合成调用返回 qoder_auth_required，无请求容器残留。真实推理及模型用量待登录后验收。
+
 ## 验证命令
 
 - 本地合同测试：python -m unittest discover -s scripts/model-bridge -v

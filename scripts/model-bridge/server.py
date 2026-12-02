@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import select
 import signal
 import socket
@@ -95,10 +96,10 @@ def private_env():
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
-def spawn(argv, cwd, env):
+def spawn(argv, cwd, env, *, capture_stderr=False):
     try:
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
                                 encoding="utf-8", errors="strict",
                                 start_new_session=os.name != "nt",
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -255,29 +256,72 @@ def codex(messages, output_format, alive):
             stop(proc)
 
 
+def qoder_container(docker, name):
+    network = setting("QODER_DOCKER_NETWORK")
+    volume = setting("QODER_DOCKER_AUTH_VOLUME")
+    if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", item) for item in (network, volume)):
+        raise Failure("invalid_qoder_container_settings", 503)
+    proxy = urlsplit(setting("QODER_DOCKER_PROXY"))
+    if (proxy.scheme != "http" or not proxy.hostname or not proxy.port or proxy.username is not None
+            or proxy.path or proxy.query or proxy.fragment):
+        raise Failure("invalid_qoder_container_settings", 503)
+    try:
+        result = subprocess.run([docker, "network", "inspect", "--format", "{{.Internal}}", network],
+                                env=private_env(), timeout=5, capture_output=True, text=True, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure("qoder_network_unverified", 503) from exc
+    if result.returncode or result.stdout.strip() != "true":
+        raise Failure("qoder_network_unverified", 503)
+    return [
+        docker, "run", "--rm", "-i", "--pull", "never", "--name", name,
+        "--network", network,
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "10001:10001", "--pids-limit", "64", "--workdir", "/workspace",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m",
+        "--mount", f"type=volume,source={volume},target=/qoder-auth",
+        "--env", "HOME=/tmp", "--env", "QODERCN_CONFIG_DIR=/qoder-auth",
+        "--env", "HTTPS_PROXY=" + setting("QODER_DOCKER_PROXY"),
+        "--env", "HTTP_PROXY=" + setting("QODER_DOCKER_PROXY"),
+        setting("QODER_DOCKER_IMAGE"),
+    ]
+
+
 def qoder(messages, output_format, alive):
     # The deployment launcher must provide a separately authorized, restricted Qoder identity.
     # It owns the OS isolation and passes these arguments to the pinned Qoder CLI.
-    launcher, model = setting("QODER_ISOLATED_EXE"), setting("QODER_MODEL")
+    docker = os.environ.get("ARDOR_BRIDGE_QODER_DOCKER_EXE")
+    launcher = docker or setting("QODER_ISOLATED_EXE")
+    model = setting("QODER_MODEL")
+    name = "ardor-qoder-request-" + uuid.uuid4().hex
+    container = qoder_container(docker, name) if docker else None
     with tempfile.TemporaryDirectory(prefix="ardor-qoder-") as cwd:
         with tempfile.TemporaryDirectory(prefix="ardor-qoder-config-") as cfg_dir:
             empty = Path(cfg_dir) / "mcp.json"
             empty.write_text('{"mcpServers":{}}', encoding="utf-8")
-            proc = spawn([launcher, "-p", "--input-format", "text", "--output-format", "json",
-                          "-m", model, "--tools", "", "--max-turns", "2",
-                          "--mcp-config", str(empty), "--strict-mcp-config",
-                          "--disallowed-tools", "mcp_list,mcp_get,mcp_call", "-w", cwd], cwd, private_env())
+            mcp_config = '{"mcpServers":{}}' if container else str(empty)
+            proc = spawn((container or [launcher]) + [
+                "-p", "--input-format", "text", "--output-format", "json",
+                "-m", model, "--tools", "", "--max-turns", "2",
+                "--mcp-config", mcp_config, "--strict-mcp-config", "--no-session-persistence",
+                "--disallowed-tools", "mcp_list,mcp_get,mcp_call", "-w", "/workspace" if container else cwd,
+            ], cwd, private_env(), capture_stderr=True)
             deadline = time.monotonic() + 95
             try:
                 first = True
                 while True:
                     check(deadline, alive)
                     try:
-                        out, _ = proc.communicate(instructions(messages, output_format) if first else None,
+                        out, error_output = proc.communicate(instructions(messages, output_format) if first else None,
                                                   timeout=0.2)
                         break
                     except subprocess.TimeoutExpired:
                         first = False
+                if proc.returncode:
+                    diagnostic = (out + "\n" + error_output).lower()
+                    if any(marker in diagnostic for marker in (
+                            "not logged in", "please login", "please log in", "please sign in",
+                            "not authenticated", "请登录", "请先登录")):
+                        raise Failure("qoder_auth_required", 503)
                 data = decode(out)
                 if proc.returncode or data.get("is_error"):
                     error = str(data.get("result", "")).lower()
@@ -287,6 +331,12 @@ def qoder(messages, output_format, alive):
                 return data.get("result"), model, usage(data.get("usage"), "input_tokens", "output_tokens")
             finally:
                 stop(proc)
+                if docker:
+                    try:
+                        subprocess.run([docker, "rm", "-f", name], env=private_env(), timeout=10,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise Failure("qoder_container_cleanup_failed") from exc
 
 
 ADAPTERS = dict(zip(MODELS, (workbuddy, codex, qoder)))
