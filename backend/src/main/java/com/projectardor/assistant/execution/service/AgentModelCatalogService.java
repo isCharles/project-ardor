@@ -38,6 +38,9 @@ public class AgentModelCatalogService {
     public static final String PRIMARY = "PRIMARY";
     public static final String FALLBACK = "FALLBACK";
     public static final String FALLBACK_PREFIX = "FALLBACK:";
+    private static final String LOCAL_PREFIX = "LOCAL:";
+    private static final Map<String, String> LOCAL_LABELS = Map.of(
+            "workbuddy", "WorkBuddy HY4 Flash Free", "codex", "Codex", "qoder", "Qoder");
     private static final int MAX_RELAY_MODELS = 300;
     private static final int MAX_CATALOG_CACHE_ENTRIES = 256;
     private static final long CATALOG_CACHE_TTL_MILLIS = 60_000;
@@ -144,7 +147,15 @@ public class AgentModelCatalogService {
         Map<String, UserModelSettingsStore.Setting> settings = settingsFor(userId);
         List<Option> options = new ArrayList<>();
         try {
-            options.add(option(PRIMARY, llmConfigService.getRuntimeConfig(userId), settings));
+            var primary = llmConfigService.getRuntimeConfig(userId);
+            options.add(option(PRIMARY, primary, settings));
+            if (LlmConfigService.isLocalBridge(primary)) {
+                for (String model : List.of("workbuddy", "codex", "qoder")) {
+                    if (!model.equals(primary.model())) {
+                        options.add(option(LOCAL_PREFIX + model, localConfig(primary, model), settings));
+                    }
+                }
+            }
         } catch (RuntimeException unavailable) {
             options.add(new Option(PRIMARY, "Primary model", "OPENAI_COMPATIBLE", false, false,
                     ModelReasoningPolicy.levels(new LlmConfigService.LlmRuntimeConfig(
@@ -195,6 +206,14 @@ public class AgentModelCatalogService {
 
     public Resolved resolve(UUID userId, String choice) {
         String normalized = choice == null ? PRIMARY : choice.strip().toUpperCase(Locale.ROOT);
+        if (normalized.startsWith(LOCAL_PREFIX)) {
+            var primary = llmConfigService.getRuntimeConfig(userId);
+            String model = normalized.substring(LOCAL_PREFIX.length()).toLowerCase(Locale.ROOT);
+            if (!LlmConfigService.isLocalBridge(primary) || !llmConfigService.localBridgeChatEnabled(primary, model)) {
+                throw new IllegalArgumentException("本机聊天模型尚未启用");
+            }
+            return new Resolved(LOCAL_PREFIX + model, localConfig(primary, model));
+        }
         if (normalized.startsWith(FALLBACK_PREFIX)) {
             var fallback = auxiliaryConfigService.runtimeConfig(userId, AuxiliaryServiceType.FALLBACK_LLM)
                     .orElseThrow(() -> new IllegalArgumentException("备用模型尚未配置"));
@@ -208,7 +227,17 @@ public class AgentModelCatalogService {
             return new Resolved(FALLBACK, fallback(fallback));
         }
         if (!PRIMARY.equals(normalized)) throw new IllegalArgumentException("未知的模型选项");
-        return new Resolved(PRIMARY, llmConfigService.getRuntimeConfig(userId));
+        var primary = llmConfigService.getRuntimeConfig(userId);
+        if (LlmConfigService.isLocalBridge(primary) && !llmConfigService.localBridgeChatEnabled(primary, primary.model())) {
+            throw new IllegalArgumentException("本机聊天模型尚未启用");
+        }
+        return new Resolved(PRIMARY, primary);
+    }
+
+    private static LlmConfigService.LlmRuntimeConfig localConfig(
+            LlmConfigService.LlmRuntimeConfig primary, String model) {
+        return new LlmConfigService.LlmRuntimeConfig(
+                primary.provider(), primary.baseUrl(), model, primary.apiKey());
     }
 
     public boolean nativeControl(UUID userId, String choice) {
@@ -318,13 +347,15 @@ public class AgentModelCatalogService {
             Map<String, UserModelSettingsStore.Setting> settings) {
         String settingsKey = ModelConfigFingerprint.of(config);
         UserModelSettingsStore.Setting setting = settings.get(settingsKey);
-        return new Option(id, config.model(), config.provider().name(),
-                true, ModelReasoningPolicy.resolve(config, ReasoningDepth.AUTO).nativeControl(),
+        boolean local = LlmConfigService.isLocalBridge(config);
+        return new Option(id, local ? LOCAL_LABELS.get(config.model()) : config.model(), config.provider().name(),
+                !local || llmConfigService.localBridgeChatEnabled(config, config.model()),
+                !local && ModelReasoningPolicy.resolve(config, ReasoningDepth.AUTO).nativeControl(),
                 ModelReasoningPolicy.levels(config), AgentImageModelPolicy.supports(config),
                 setting == null || setting.visible(),
                 setting == null ? "AUTO" : setting.thinkingEffort(),
                 setting == null ? null : setting.contextWindowTokens(),
-                settingsKey);
+                settingsKey, local);
     }
 
     private LlmConfigService.LlmRuntimeConfig fallback(AuxiliaryApiConfigService.AuxiliaryRuntimeConfig config) {
@@ -339,15 +370,15 @@ public class AgentModelCatalogService {
 
     public record Option(String id, String label, String provider, boolean available, boolean nativeControl,
             List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput, boolean visible,
-            String thinkingEffort, Long contextWindowTokens, String settingsKey) {
+            String thinkingEffort, Long contextWindowTokens, String settingsKey, boolean textOnly) {
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null);
+            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null, false);
         }
 
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null);
+            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null, false);
         }
     }
 

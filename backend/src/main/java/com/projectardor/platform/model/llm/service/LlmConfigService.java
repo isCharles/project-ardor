@@ -25,6 +25,9 @@ public class LlmConfigService {
     @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-url:}")
     private String localBridgeUrl = "";
 
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-chat-models:workbuddy}")
+    private java.util.Set<String> localBridgeChatModels = java.util.Set.of("workbuddy");
+
     private final LlmProviderConfigRepository repository;
     private final ApiKeyCipher cipher;
     private final ExternalBaseUrlPolicy externalBaseUrlPolicy;
@@ -141,6 +144,11 @@ public class LlmConfigService {
     @Transactional
     public void delete(UUID userId) {
         repository.deleteByUserId(userId);
+    }
+
+    public boolean localBridgeChatEnabled(LlmRuntimeConfig config, String model) {
+        return isLocalBridge(config) && config.baseUrl().equals(localBridgeUrl)
+                && LOCAL_MODELS.contains(model) && localBridgeChatModels.contains(model);
     }
 
     private String runtimeBaseUrl(LlmProvider provider, String raw, String model) {

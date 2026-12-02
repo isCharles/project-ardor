@@ -59,6 +59,36 @@ class AgentModelCatalogServiceTests {
     }
 
     @Test
+    void exposesLocalRoutesOnlyForTheUserWithASelectedBridgeAndResolvesEnabledRoutes() {
+        UUID localUser = UUID.randomUUID();
+        UUID externalUser = UUID.randomUUID();
+        var llm = mock(LlmConfigService.class);
+        var auxiliary = mock(AuxiliaryApiConfigService.class);
+        var discovery = mock(LlmModelDiscoveryService.class);
+        var local = new LlmConfigService.LlmRuntimeConfig(
+                LlmProvider.OPENAI_COMPATIBLE, "http://127.0.0.1:18767/v1", "workbuddy", "bridge-token");
+        var external = new LlmConfigService.LlmRuntimeConfig(
+                LlmProvider.OPENAI_COMPATIBLE, "https://api.example.com/v1", "external", "external-token");
+        when(llm.getRuntimeConfig(localUser)).thenReturn(local);
+        when(llm.getRuntimeConfig(externalUser)).thenReturn(external);
+        when(llm.localBridgeChatEnabled(local, "workbuddy")).thenReturn(true);
+        when(llm.localBridgeChatEnabled(local, "codex")).thenReturn(true);
+
+        var catalog = new AgentModelCatalogService(llm, auxiliary, discovery);
+        assertThat(catalog.options(localUser)).filteredOn(AgentModelCatalogService.Option::textOnly)
+                .extracting(AgentModelCatalogService.Option::label).containsExactly(
+                        "WorkBuddy HY4 Flash Free", "Codex", "Qoder");
+        assertThat(catalog.options(localUser)).anyMatch(o -> o.id().equals("LOCAL:qoder") && !o.available());
+        assertThat(catalog.resolve(localUser, "LOCAL:codex").config())
+                .isEqualTo(new LlmConfigService.LlmRuntimeConfig(local.provider(), local.baseUrl(), "codex", local.apiKey()));
+        assertThatThrownBy(() -> catalog.resolve(localUser, "LOCAL:qoder"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(catalog.options(externalUser)).noneMatch(AgentModelCatalogService.Option::textOnly);
+        assertThatThrownBy(() -> catalog.resolve(externalUser, "LOCAL:codex"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void keepsTheLastKnownRelayCatalogWhenDiscoveryTemporarilyFails() {
         UUID user = UUID.randomUUID();
         var llm = mock(LlmConfigService.class);

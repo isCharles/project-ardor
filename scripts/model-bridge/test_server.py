@@ -26,9 +26,10 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(server.Failure, "invalid_transfer_encoding"):
             handler.read_body()
 
-    def test_tools_and_stream_are_rejected_before_dispatch(self):
+    def test_tools_and_non_text_content_are_rejected_before_dispatch(self):
         with patch.dict(server.ADAPTERS, codex=lambda *_: self.fail("dispatched")):
-            for field in ({"tools": [{"type": "function"}]}, {"stream": True},
+            for field in ({"tools": [{"type": "function"}]},
+                          {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
                           {"messages": [{"role": "tool", "content": "result"}]}):
                 with self.assertRaises(server.Failure) as result:
                     server.complete(self.body | field, lambda: True)
@@ -40,6 +41,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result["model"], "codex/fixture")
         self.assertNotIn("usage", result)
         self.assertTrue(json.loads(result["choices"][0]["message"]["content"])["ok"])
+
+    def test_completed_sse_carries_one_answer_and_real_usage(self):
+        tokens = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+        body = self.body | {"stream": True, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Synthetic"}]},
+        ]}
+        with patch.dict(server.ADAPTERS, codex=lambda *_: ("answer", "fixture", tokens)):
+            result = server.complete(body, lambda: True)
+        events = server.completed_sse(result).decode().strip().split("\n\n")
+        answer, stop, usage = [json.loads(event.removeprefix("data: ")) for event in events[:-1]]
+        self.assertEqual(answer["choices"][0]["delta"]["content"], "answer")
+        self.assertEqual(stop["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(usage["usage"], tokens)
+        self.assertEqual(events[-1], "data: [DONE]")
 
     def test_bad_json_and_empty_result(self):
         body = self.body | {"response_format": {"type": "json_object"}}
@@ -59,7 +74,7 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(server.Failure, "workbuddy_rate_limited"):
                 server.complete(body, lambda: True)
             request = conn.request.call_args
-            self.assertEqual(json.loads(request.args[2])["model"], "hy4flash-free")
+            self.assertEqual(json.loads(request.args[2])["model"], "cn/hy4flash-free")
             self.assertEqual(conn.request.call_count, 1)
             reply.status = 200
             reply.read.return_value = b'{"model":"paid-model"}'

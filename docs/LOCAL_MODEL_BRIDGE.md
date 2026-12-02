@@ -1,6 +1,6 @@
 # 候选部署：本机模型桥接
 
-Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGateway 和 OPENAI_COMPATIBLE 的 chat/completions 协议。Agent 的 LangChain4j 路径仍需要工具能力，尚未验收的本机路由会在进入 Agent 循环前被拒绝。三个别名只控制当前测试账户的个人配置。
+Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGateway 和 OPENAI_COMPATIBLE 的 chat/completions 协议。聊天模型选择器会为配置了本机桥接的个人账户列出 WorkBuddy、Codex 和 Qoder。本机模型用于纯文本对话，不注册业务工具，现有支持工具的模型仍走原流程。
 
 ## 启动和切换
 
@@ -11,11 +11,11 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 
 | 路由 | 桥接环境变量 | 验收状态 |
 | --- | --- | --- |
-| WorkBuddy | ARDOR_BRIDGE_WORKBUDDY_URL、ARDOR_BRIDGE_WORKBUDDY_KEY | 本机 mix2api/2.8.9 在 127.0.0.1:58721。未认证模型列表返回 401。需独立授权 Key 和只允许 hy4flash-free 的网关映射，尚未取得实际模型结果。 |
+| WorkBuddy | ARDOR_BRIDGE_WORKBUDDY_URL、ARDOR_BRIDGE_WORKBUDDY_KEY | 本机 mix2api 在 127.0.0.1:58721。Ardor 专用 Key 绑定国内出口，仅允许 cn/hy4flash-free。已验证真实文本、结构化面试纪要、确认后复盘和候选页面读回。 |
 | Codex | ARDOR_BRIDGE_CODEX_EXE、ARDOR_BRIDGE_CODEX_HOME、ARDOR_BRIDGE_CODEX_MODEL | 第二个 CODEX_HOME 必须单独授权并保持空配置。适配器创建临时目录与临时会话，要求只读沙箱、禁止 Web 搜索及 shell。版本探测为 codex-cli 0.167.0，尚未验收授权后的真实会话及工具限制。 |
-| Qoder | ARDOR_BRIDGE_QODER_ISOLATED_EXE、ARDOR_BRIDGE_QODER_MODEL | 需单独授权的 CLI 及隔离启动器。启动器需要限制工作区写入、继承配置及工具联网，只允许必要模型连接，并转发 stdin/stdout 和退出码。当前仅确认桌面 Launcher，未取得可验收的 CLI/隔离启动器，保持不配置。 |
+| Qoder | ARDOR_BRIDGE_QODER_ISOLATED_EXE、ARDOR_BRIDGE_QODER_MODEL | 需单独授权的 CLI 及隔离启动器。启动器需要限制工作区写入、继承配置及工具联网，只允许必要模型连接，并转发 stdin/stdout 和退出码。已定位 Qoder CLI CN 1.1.90 并核对无头 JSON 和工具限制参数。隔离启动器及真实推理待验收，保持不配置。 |
 
-桥接端对带 tools 的请求和 stream=true 返回 400。结构化请求可使用 response_format=json_object，桥接校验结果为 JSON 对象。Ardor 原有复盘入口继续用业务解析器检查字段。CLI 路由在断开或超时后终止进程，Windows 使用 taskkill /T。真实 CLI 的进程树清理、上游远端取消及用量均待验证。缺失的用量不写入 usage，日志标记 unknown。
+部署参数 APP_MODEL_LOCAL_BRIDGE_CHAT_MODELS 以逗号分隔启用聊天模型，默认只有 workbuddy。先完成相应账号授权和隔离验收，再启用 codex 或 qoder。桥接拒绝工具和图片输入。聊天使用 SSE 兼容封装，在上游完整生成后一次返回，不报告为原生增量流式。结构化请求可使用 response_format=json_object，桥接校验结果为 JSON 对象。Ardor 原有复盘入口继续用业务解析器检查字段。CLI 路由在断开或超时后终止进程，Windows 使用 taskkill /T。真实 CLI 的进程树清理、上游远端取消及用量均待验证。缺失的用量不写入 usage，日志标记 unknown。
 
 ## 验证命令
 
@@ -25,3 +25,7 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 - 已观察到临时 Docker 容器访问 http://host.docker.internal:18767/v1/chat/completions 返回桥接的 HTTP 401，证明网络可达，尚未证明真实模型调用。
 
 2026-12-02 候选验证：独立 Docker 数据库和 Redis 已启动，前端 13092、后端 18092。通过候选前端运行复盘冒烟脚本时，实际后端使用 HTTP chunked 请求，修复后桥接明确返回 workbuddy / route_not_configured。未加载上游密钥，因此尚未进行真实生成或复盘页面验收。
+
+2026-12-02 WorkBuddy 实际验收：桥接固定向 mix2api 请求 cn/hy4flash-free 并校验响应模型，Ardor 侧显示 workbuddy/hy4flash-free。合成记录完成纪要生成、确认、复盘生成和页面详情读回，共 1 道题。网关按 Ardor Key 记录 4 次成功请求（含诊断探针），均为 hy4-flash-free、0.00 积分。工具调用、原生流式和远端取消尚未验收。
+
+候选聊天验收：在现有合成账户的聊天输入框选择 WorkBuddy HY4 Flash Free，收到并读回合成回复。Codex、Qoder 在菜单中标为未配置。使用非默认前端端口时，将前端的精确来源加入 ARDOR_API_ALLOWED_ORIGINS，例如 http://127.0.0.1:13092。

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 MODELS = ("workbuddy", "codex", "qoder")
 FREE_MODEL = "hy4flash-free"
+WORKBUDDY_MODEL_ID = "cn/" + FREE_MODEL
 LIMIT = 512 * 1024
 
 
@@ -42,7 +43,7 @@ def workbuddy(messages, output_format, _alive):
         raise Failure("invalid_workbuddy_url", 503)
     headers = {"Authorization": "Bearer " + setting("WORKBUDDY_KEY"),
                "Content-Type": "application/json"}
-    body = {"model": FREE_MODEL, "messages": messages, "stream": False}
+    body = {"model": WORKBUDDY_MODEL_ID, "messages": messages, "stream": False}
     if output_format:
         body["response_format"] = {"type": "json_object"}
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=90)
@@ -58,7 +59,7 @@ def workbuddy(messages, output_format, _alive):
         data = decode(reply.read(LIMIT + 1))
     finally:
         connection.close()
-    if data.get("model") != FREE_MODEL:
+    if data.get("model") != WORKBUDDY_MODEL_ID:
         raise Failure("unexpected_workbuddy_model")
     try:
         choice = data["choices"][0]
@@ -291,18 +292,30 @@ def qoder(messages, output_format, alive):
 ADAPTERS = dict(zip(MODELS, (workbuddy, codex, qoder)))
 
 
+def text_message(message):
+    if (not isinstance(message, dict)
+            or message.get("role") not in ("system", "user", "assistant", "developer")
+            or message.get("tool_calls") or message.get("function_call")):
+        raise Failure("text_only_route", 400)
+    content = message.get("content")
+    if isinstance(content, list) and content and all(
+            isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            for part in content):
+        content = "\n".join(part["text"] for part in content)
+    if not isinstance(content, str):
+        raise Failure("text_only_route", 400)
+    return {"role": message["role"], "content": content}
+
+
 def complete(body, alive):
     route = body.get("model")
     if not isinstance(route, str) or route not in ADAPTERS:
         raise Failure("unknown_model", 404)
-    messages = body.get("messages")
-    if (not isinstance(messages, list) or not messages
-            or any(not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant", "developer")
-                   or not isinstance(m.get("content"), str) for m in messages)
-            or body.get("tools") or body.get("functions") or body.get("tool_choice") not in (None, "none")):
+    raw_messages = body.get("messages")
+    if (not isinstance(raw_messages, list) or not raw_messages or body.get("tools")
+            or body.get("functions") or body.get("tool_choice") not in (None, "none")):
         raise Failure("text_only_route", 400)
-    if body.get("stream"):
-        raise Failure("streaming_not_supported", 400)
+    messages = [text_message(message) for message in raw_messages]
     fmt = body.get("response_format") or {}
     if not isinstance(fmt, dict) or fmt.get("type") not in (None, "text", "json_object"):
         raise Failure("response_format_not_supported", 400)
@@ -323,6 +336,20 @@ def complete(body, alive):
     return out
 
 
+def completed_sse(result):
+    base = {key: result[key] for key in ("id", "created", "model")}
+    base["object"] = "chat.completion.chunk"
+    message = result["choices"][0]["message"]
+    chunks = [
+        base | {"choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+        base | {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    if "usage" in result:
+        chunks.append(base | {"choices": [], "usage": result["usage"]})
+    return ("".join("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n" for chunk in chunks)
+            + "data: [DONE]\n\n").encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -333,8 +360,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, status, data):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_payload(status, "application/json", payload)
+
+    def send_payload(self, status, content_type, payload):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -394,7 +424,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = complete(body, self.alive)
             finally:
                 self.server.capacity.release()
-            self.send_json(200, result)
+            if body.get("stream") is True:
+                self.send_payload(200, "text/event-stream", completed_sse(result))
+            else:
+                self.send_json(200, result)
             print(f"route={route} status=200 usage={'known' if 'usage' in result else 'unknown'}", flush=True)
         except (BrokenPipeError, ConnectionResetError):
             return
