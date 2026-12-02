@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -12,6 +13,18 @@ import server
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.body = {"model": "codex", "messages": [{"role": "user", "content": "Synthetic"}]}
+
+    def test_chunked_request_body_accepts_jdk_framing_and_rejects_oversize(self):
+        handler = object.__new__(server.Handler)
+        handler.headers = {"Transfer-Encoding": "chunked"}
+        handler.rfile = io.BytesIO(b"2\r\n{}\r\n0\r\n\r\n")
+        self.assertEqual(handler.read_body(), b"{}")
+        handler.rfile = io.BytesIO(f"{server.LIMIT + 1:x}\r\n".encode())
+        with self.assertRaisesRegex(server.Failure, "invalid_length"):
+            handler.read_body()
+        handler.headers["Content-Length"] = "2"
+        with self.assertRaisesRegex(server.Failure, "invalid_transfer_encoding"):
+            handler.read_body()
 
     def test_tools_and_stream_are_rejected_before_dispatch(self):
         with patch.dict(server.ADAPTERS, codex=lambda *_: self.fail("dispatched")):

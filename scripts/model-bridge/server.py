@@ -339,6 +339,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def read_body(self):
+        encoding = self.headers.get("Transfer-Encoding", "").lower().strip()
+        if encoding:
+            if encoding != "chunked" or self.headers.get("Content-Length") is not None:
+                raise Failure("invalid_transfer_encoding", 400)
+            data = bytearray()
+            while True:
+                line = self.rfile.readline(129)
+                if not line.endswith(b"\r\n"):
+                    raise Failure("invalid_chunk", 400)
+                size_field = line[:-2].split(b";", 1)[0]
+                if not size_field or any(c not in b"0123456789abcdefABCDEF" for c in size_field):
+                    raise Failure("invalid_chunk", 400)
+                size = int(size_field, 16)
+                if size > LIMIT - len(data):
+                    raise Failure("invalid_length", 413)
+                if size == 0:
+                    if self.rfile.read(2) != b"\r\n":
+                        raise Failure("invalid_chunk_trailer", 400)
+                    return bytes(data)
+                chunk = self.rfile.read(size)
+                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                    raise Failure("invalid_chunk", 400)
+                data.extend(chunk)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError as exc:
+            raise Failure("invalid_length", 400) from exc
+        if not 0 < length <= LIMIT:
+            raise Failure("invalid_length", 413)
+        return self.rfile.read(length)
+
     def do_POST(self):
         route = "unresolved"
         try:
@@ -348,14 +380,9 @@ class Handler(BaseHTTPRequestHandler):
             supplied = self.headers.get("Authorization", "").encode()
             if not hmac.compare_digest(supplied, ("Bearer " + self.server.token).encode()):
                 raise Failure("unauthorized", 401)
+            raw = self.read_body()
             try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError as exc:
-                raise Failure("invalid_length", 400) from exc
-            if not 0 < length <= LIMIT:
-                raise Failure("invalid_length", 413)
-            try:
-                body = decode(self.rfile.read(length))
+                body = decode(raw)
             except Failure as exc:
                 raise Failure(exc.code, 400) from exc
             model = body.get("model")

@@ -23,3 +23,5 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 - Java 聚焦测试（在 backend 执行）：mvn -q '-Dtest=LlmConfigServiceTests,CompatibleLlmGatewayTests' test
 - 真实候选业务验证：在隔离栈设置 ARDOR_ACCEPTANCE_DISPOSABLE_DB=true、ARDOR_CANDIDATE_URL 与 ARDOR_BRIDGE_TOKEN，执行 node scripts/model-bridge/recap-smoke.mjs workbuddy。其余两路更换末尾别名。脚本新建合成账户，检查文本连接、真实后端标识、纪要生成和确认后的复盘读回。随后在同一候选账户的“面试记录”打开复盘核对界面显示。只在取得候选凭据和调用授权后运行。
 - 已观察到临时 Docker 容器访问 http://host.docker.internal:18767/v1/chat/completions 返回桥接的 HTTP 401，证明网络可达，尚未证明真实模型调用。
+
+2026-12-02 候选验证：独立 Docker 数据库和 Redis 已启动，前端 13092、后端 18092。通过候选前端运行复盘冒烟脚本时，实际后端使用 HTTP chunked 请求，修复后桥接明确返回 workbuddy / route_not_configured。未加载上游密钥，因此尚未进行真实生成或复盘页面验收。
