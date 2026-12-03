@@ -11,7 +11,7 @@ import { api } from "@/lib/api";
 
 type Depth = "AUTO" | "QUICK" | "STANDARD" | "DEEP";
 export type ReasoningLevel = { value: Depth; label: string };
-export type ModelOption = { id: string; label: string; provider: string; available: boolean; nativeControl: boolean; imageInput?: boolean; textOnly?: boolean; source?: string; free?: boolean; creditMultiplier?: number | null; tokenRate?: { input: number; cachedInput: number; output: number } | null; reasoningLevels?: ReasoningLevel[]; visible?: boolean; thinkingEffort?: Depth; contextWindowTokens?: number | null; settingsKey?: string };
+export type ModelOption = { id: string; label: string; provider: string; available: boolean; nativeControl: boolean; imageInput?: boolean; textOnly?: boolean; source?: string; sourceLabel?: string; free?: boolean; creditMultiplier?: number | null; tokenRate?: { input: number; cachedInput: number; output: number } | null; reasoningLevels?: ReasoningLevel[]; visible?: boolean; thinkingEffort?: Depth; contextWindowTokens?: number | null; settingsKey?: string };
 type SourceUsage = {
   windows?: { remainingPercent: number; windowMinutes: number; resetsAt: number | null }[];
   creditBuckets?: { kind: string; remaining: number; total: number | null }[];
@@ -59,11 +59,13 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
 
   const visibleModels = models.filter((item) => item.visible !== false);
   const groupedModels = new Map<string, ModelOption[]>();
+  const groupLabels = new Map<string, string>();
   for (const item of visibleModels) {
     const source = item.source ?? (item.id.startsWith("FALLBACK") ? "relay" : "primary");
     const group = groupedModels.get(source);
     if (group) group.push(item);
     else groupedModels.set(source, [item]);
+    if (!groupLabels.has(source) && item.sourceLabel) groupLabels.set(source, item.sourceLabel);
   }
   const sourceLabels: Record<string, string> = {
     primary: t("Primary connection", "主模型连接"),
@@ -89,9 +91,9 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
     </button>
     {open && position && createPortal(<div ref={popup} role="dialog" aria-label={t("Model and thinking depth options", "模型与思考深度选项")} style={position} className="ardor-depth-popover fixed z-40 overflow-y-auto rounded-3xl border border-stone-200 bg-[#fcfcf9] p-3 shadow-xl">
       <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-        {[...groupedModels].map(([source, items]) => <section key={source} aria-label={sourceLabels[source] ?? source}>
+        {[...groupedModels].map(([source, items]) => <section key={source} aria-label={groupLabels.get(source) ?? sourceLabels[source] ?? source}>
           <div className="flex items-center justify-between gap-2 px-2.5 pb-1 pt-0.5 text-[10px] text-stone-500">
-            <h3 className="font-semibold">{sourceLabels[source] ?? source}</h3>
+            <h3 className="font-semibold">{groupLabels.get(source) ?? sourceLabels[source] ?? source}</h3>
             {sourceUsage[source]?.windows?.length ? <span className="flex flex-wrap justify-end gap-x-2 tabular-nums">
               {sourceUsage[source].windows.map((window, index) => {
                 const minutes = window.windowMinutes;

@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.projectardor.assistant.execution.service.AgentModelCatalogService;
 import com.projectardor.assistant.execution.service.AgentModelDescriptionService;
 import com.projectardor.platform.identity.auth.security.ArdorPrincipal;
+import com.projectardor.platform.model.connection.service.ModelConnectionService;
 import com.projectardor.platform.model.llm.service.LocalBridgeUsageService;
 
 @RestController
@@ -23,12 +24,20 @@ public class AgentModelCatalogController {
     private final AgentModelCatalogService catalog;
     private final AgentModelDescriptionService descriptions;
     private final LocalBridgeUsageService localUsage;
+    private final ModelConnectionService connections;
 
     public AgentModelCatalogController(AgentModelCatalogService catalog, AgentModelDescriptionService descriptions,
             LocalBridgeUsageService localUsage) {
+        this(catalog, descriptions, localUsage, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AgentModelCatalogController(AgentModelCatalogService catalog, AgentModelDescriptionService descriptions,
+            LocalBridgeUsageService localUsage, ModelConnectionService connections) {
         this.catalog = catalog;
         this.descriptions = descriptions;
         this.localUsage = localUsage;
+        this.connections = connections;
     }
 
     @GetMapping
@@ -36,11 +45,16 @@ public class AgentModelCatalogController {
         return catalog.options(principal.userId());
     }
 
+    /**
+     * The quota of each source. The grant names the calling user, so the bridge reports that
+     * user's own quota and never the deployment account's.
+     */
     @GetMapping("/source-usage")
     public Map<String, LocalBridgeUsageService.SourceUsage> sourceUsage(@AuthenticationPrincipal ArdorPrincipal principal) {
         var usage = new java.util.LinkedHashMap<String, LocalBridgeUsageService.SourceUsage>();
+        String grant = connections == null ? null : connections.grantFor(principal.userId());
         for (String source : List.of("codex", "qoder")) {
-            localUsage.usage(principal.userId(), source).ifPresent(result -> usage.put(source, result));
+            localUsage.usage(principal.userId(), source, grant).ifPresent(result -> usage.put(source, result));
         }
         return usage;
     }

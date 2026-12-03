@@ -399,6 +399,16 @@ export default function AgentHomePage() {
     return () => { active = false; window.removeEventListener("ardor:permissions-changed", reloadPermissions); };
   }, [modelCatalogRetry]);
 
+  // The provider sends the browser back here after the user approved a connection. Reopen the
+  // model dialog and reload the catalog so the new models appear straight away.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.get("modelConnection")) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    setModelSettingsOpen(true);
+    setModelCatalogRetry((current) => current + 1);
+  }, []);
+
   useEffect(() => {
     if (!memoryOpen) return;
     let active = true;
@@ -1705,7 +1715,8 @@ export default function AgentHomePage() {
         </section>
       </div>
 
-      {modelSettingsOpen && <ModelSettingsDialog models={modelOptions} onClose={() => setModelSettingsOpen(false)} onSave={saveModelSettings} />}
+      {modelSettingsOpen && <ModelSettingsDialog models={modelOptions} onClose={() => setModelSettingsOpen(false)} onSave={saveModelSettings}
+        onCatalogChanged={() => setModelCatalogRetry((current) => current + 1)} />}
 
       {renaming && <AppDialog title={t("Rename chat", "重命名对话")} onClose={() => { if (!renamePending) setRenaming(null); }}>
         <form onSubmit={renameConversation}>

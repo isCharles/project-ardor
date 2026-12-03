@@ -19,6 +19,8 @@ import com.projectardor.admin.service.SystemApiConfigService;
 @Service
 public class LlmConfigService {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(LlmConfigService.class);
+
     private static final String LOCAL_SELECTOR = "https://ardor-local.invalid/v1";
     private static final java.util.Set<String> LOCAL_MODELS =
             java.util.Set.of("workbuddy", "codex", "qoder");
@@ -31,6 +33,9 @@ public class LlmConfigService {
 
     @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-shared-token:}")
     private String sharedChatToken = "";
+
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-grant-key:}")
+    private String localBridgeGrantKey = "";
 
     private final LlmProviderConfigRepository repository;
     private final ApiKeyCipher cipher;
@@ -157,10 +162,45 @@ public class LlmConfigService {
                 runtimeBaseUrl(LlmProvider.OPENAI_COMPATIBLE, LOCAL_SELECTOR, model), model, sharedChatToken));
     }
 
+    /**
+     * The model bridge of this deployment. It is separate from the shared chat route because a
+     * user connection needs the bridge even when no shared chat model is published.
+     *
+     * <p>A bridge address that fails validation is reported as no bridge at all, so a
+     * misconfigured deployment still serves its own models instead of failing the whole catalog.
+     */
+    public Optional<LlmRuntimeConfig> localBridgeEndpoint() {
+        if (localBridgeUrl.isBlank()) return Optional.empty();
+        try {
+            return Optional.of(new LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE, validatedBridgeUrl(), "",
+                    sharedChatToken));
+        } catch (IllegalStateException misconfigured) {
+            log.warn("The deployment model bridge address is invalid: {}", misconfigured.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /** True when the deployment signed per-user bridge grants, which user connections need. */
+    public boolean localBridgeGrantsEnabled() {
+        return localBridgeGrantKey != null && !localBridgeGrantKey.isBlank();
+    }
+
     public boolean isConfiguredLocalBridge(LlmRuntimeConfig config) {
         return isLocalBridge(config) && config.baseUrl().equals(localBridgeUrl);
     }
 
+    /**
+     * True when the config addresses this deployment's bridge, whatever model it carries.
+     *
+     * <p>The bridge endpoint has no model of its own: a user connection reaches the bridge before
+     * a model is chosen, so the catalog request must not depend on a model being present.
+     */
+    public boolean isBridgeEndpoint(LlmRuntimeConfig config) {
+        if (config == null || config.provider() != LlmProvider.OPENAI_COMPATIBLE) return false;
+        if (localBridgeUrl.isBlank() || !config.baseUrl().equals(localBridgeUrl)) return false;
+        String host = java.net.URI.create(config.baseUrl()).getHost();
+        return "127.0.0.1".equals(host) || "host.docker.internal".equals(host);
+    }
     public boolean localBridgeChatEnabled(LlmRuntimeConfig config, String model) {
         return isConfiguredLocalBridge(config)
                 && localModelSource(model) != null && localBridgeChatModels.contains(localModelSource(model));
@@ -171,6 +211,15 @@ public class LlmConfigService {
         if (provider != LlmProvider.OPENAI_COMPATIBLE || localModelSource(model) == null || localBridgeUrl.isBlank()) {
             throw new IllegalArgumentException("Local model route is unavailable");
         }
+        return validatedBridgeUrl();
+    }
+
+    /**
+     * The configured bridge address, checked against the shape a loopback bridge must have. The
+     * bridge is reached over the loopback interface, so a deployment that points it anywhere else
+     * is a misconfiguration rather than a remote service.
+     */
+    private String validatedBridgeUrl() {
         var uri = java.net.URI.create(localBridgeUrl);
         if (!"http".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() < 1
                 || !java.util.Set.of("127.0.0.1", "host.docker.internal").contains(uri.getHost())

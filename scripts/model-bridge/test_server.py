@@ -1,13 +1,25 @@
+import base64
+import hashlib
+import hmac
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import server
+
+
+def grant(key, payload):
+    """Builds a grant the way the backend does, so the test exercises the real contract."""
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+    signature = hmac.new(key.encode(), body.encode(), hashlib.sha256).digest()
+    return body + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
 
 
 class BridgeTests(unittest.TestCase):
@@ -157,6 +169,165 @@ class BridgeTests(unittest.TestCase):
                 finally:
                     server.stop(proc)
                 self.assertIsNotNone(proc.poll())
+
+
+class PerUserGrantTests(unittest.TestCase):
+    KEY = "grant-key-that-is-long-enough-1234"
+
+    def payload(self, **overrides):
+        base = {"u": "user-one", "x": int(time.time()) + 300,
+                "c": {"codex": "codex-token", "qoder": "qoder-token"}}
+        base.update(overrides)
+        return base
+
+    def test_grant_is_accepted_only_with_a_matching_signature(self):
+        with patch.dict(os.environ, {"ARDOR_BRIDGE_GRANT_KEY": self.KEY}):
+            valid = grant(self.KEY, self.payload())
+            self.assertEqual(server.grant_credential(server.grant_payload(valid), "codex"), "codex-token")
+            self.assertEqual(server.grant_credential(server.grant_payload(valid), "qoder"), "qoder-token")
+            self.assertEqual(server.grant_credential(server.grant_payload(valid), "workbuddy"), "")
+            # A forged or tampered grant must not unlock a credential.
+            self.assertIsNone(server.grant_payload(valid[:-2] + ("aa" if not valid.endswith("aa") else "bb")))
+            self.assertIsNone(server.grant_payload(grant("another-key", self.payload())))
+            self.assertIsNone(server.grant_payload("not-a-grant"))
+
+    def test_expired_grant_is_rejected(self):
+        with patch.dict(os.environ, {"ARDOR_BRIDGE_GRANT_KEY": self.KEY}):
+            expired = grant(self.KEY, self.payload(x=int(time.time()) - 1))
+            self.assertIsNone(server.grant_payload(expired))
+
+    def test_grant_is_not_usable_without_a_configured_key(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(server.grant_payload(grant(self.KEY, self.payload())))
+
+    def test_per_user_catalog_uses_the_granted_credential(self):
+        with patch.dict(os.environ, {"ARDOR_BRIDGE_GRANT_KEY": self.KEY}):
+            payload = server.grant_payload(grant(self.KEY, self.payload()))
+            identity = {"user": "user-one", "credentials": payload["c"]}
+            with patch.object(server, "codex_user_catalog", return_value=iter(
+                    [{"id": "codex/gpt-6.2-sol", "name": "GPT-6.2 Sol", "source": "codex", "available": True}])) as catalog:
+                with patch.object(server, "qoder_user_catalog", return_value=iter([])) as qoder:
+                    with patch.object(server, "workbuddy_catalog", return_value=iter([])):
+                        models = server.local_catalog(lambda: True, identity)["data"]
+            self.assertEqual([model["id"] for model in models], ["codex/gpt-6.2-sol"])
+            catalog.assert_called_once()
+            self.assertEqual(catalog.call_args.args[1], "codex-token")
+            qoder.assert_called_once()
+
+    def test_per_user_codex_call_uses_the_responses_api_with_the_users_token(self):
+        quota = {}
+        events = [
+            b'data: {"type":"response.output_text.delta","delta":"Hello"}\n',
+            b'data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":2}}}\n',
+        ]
+
+        class Reply:
+            status = 200
+            headers = {"x-codex-primary-used-percent": "25", "x-codex-primary-window-minutes": "300"}
+
+            def readline(self):
+                return events.pop(0) if events else b""
+
+            def close(self):
+                return None
+
+        with patch.object(server, "https_request", return_value=Reply()) as request:
+            text, model, tokens = server.codex_user(
+                [{"role": "user", "content": "hi"}], False, lambda: True, "gpt-6.2-sol", "codex-token", quota)
+        self.assertEqual(text, "Hello")
+        self.assertEqual(model, "gpt-6.2-sol")
+        self.assertEqual(tokens, {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        self.assertEqual(request.call_args.args[0], "POST")
+        self.assertEqual(request.call_args.args[1], "/v1/responses")
+        self.assertEqual(request.call_args.args[2], "codex-token")
+        body = request.call_args.args[3]
+        self.assertFalse(body["store"])
+        self.assertTrue(body["stream"])
+        self.assertEqual(body["model"], "gpt-6.2-sol")
+        self.assertEqual(quota["windows"],
+                         [{"remainingPercent": 75.0, "windowMinutes": 300, "resetsAt": None}])
+
+    def test_per_user_quota_error_is_reported_as_an_exhausted_quota(self):
+        class Reply:
+            status = 200
+            headers = {}
+
+            def readline(self):
+                return b'data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}\n'
+
+            def close(self):
+                return None
+
+        with patch.object(server, "https_request", return_value=Reply()):
+            with self.assertRaisesRegex(server.Failure, "codex_quota_exhausted"):
+                server.codex_user([{"role": "user", "content": "hi"}], False, lambda: True,
+                                   "gpt-6.2-sol", "codex-token", {})
+
+    def test_per_user_qoder_container_passes_the_token_and_mounts_no_shared_login(self):
+        env = {"ARDOR_BRIDGE_QODER_DOCKER_NETWORK": "private-models",
+               "ARDOR_BRIDGE_QODER_DOCKER_PROXY": "http://egress:3128",
+               "ARDOR_BRIDGE_QODER_METADATA_IMAGE": "qoder-metadata:local"}
+        with patch.dict(os.environ, env), patch.object(server.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "true"
+            command = server.qoder_user_container("docker", "request", "qoder-token", "/opt/ardor/qoder-infer.mjs")
+        self.assertIn("QODERCN_PERSONAL_ACCESS_TOKEN=qoder-token", command)
+        self.assertIn("--read-only", command)
+        self.assertIn("no-new-privileges", command)
+        self.assertFalse(any("qoder-auth" in argument for argument in command))
+        self.assertIn("--entrypoint", command)
+        self.assertIn("/opt/ardor/qoder-infer.mjs", command)
+
+    def test_the_qoder_inference_prompt_travels_on_standard_input(self):
+        """The container command ends at the script path, so the prompt cannot be an argument."""
+        script = (Path(__file__).parent / "qoder-infer.mjs").read_text(encoding="utf-8")
+        self.assertIn("process.stdin", script)
+        self.assertNotIn("process.argv[2]", script)
+
+    def test_the_qoder_prompt_is_written_once_and_not_resent(self):
+        """A second write to the same input stream fails, so the retry must not send it again."""
+        written = []
+
+        class FakeProcess:
+            returncode = 0
+
+            def __init__(self):
+                self.calls = 0
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def communicate(self, data=None, timeout=None):
+                self.calls += 1
+                if data is not None:
+                    written.append(data)
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired("qoder", timeout)
+                return ("{}", "")
+
+        process = FakeProcess()
+        env = {"ARDOR_BRIDGE_QODER_DOCKER_EXE": "docker",
+               "ARDOR_BRIDGE_QODER_DOCKER_NETWORK": "private-models",
+               "ARDOR_BRIDGE_QODER_DOCKER_PROXY": "http://egress:3128",
+               "ARDOR_BRIDGE_QODER_METADATA_IMAGE": "qoder-metadata:local"}
+        with patch.dict(os.environ, env), \
+                patch.object(server.subprocess, "run") as run, \
+                patch.object(server, "spawn", return_value=process), \
+                patch.object(server, "qoder_user_container", return_value=["docker", "run"]), \
+                patch.object(server, "decode", return_value={"result": "ok"}):
+            run.return_value.returncode = 0
+            run.return_value.stdout = "true"
+            text, model, usage = server.qoder_user(
+                [{"role": "user", "content": "hello"}], False, lambda: True, "Qwen4-Max", "qoder-token")
+        self.assertEqual(text, "ok")
+        self.assertEqual(len(written), 1, "the prompt must be written exactly once")
+        self.assertIn("hello", written[0])
 
 
 if __name__ == "__main__":

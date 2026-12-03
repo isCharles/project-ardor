@@ -61,6 +61,15 @@ services:
       APP_MODEL_LOCAL_BRIDGE_URL: ${APP_MODEL_LOCAL_BRIDGE_URL:-}
       APP_MODEL_LOCAL_BRIDGE_SHARED_TOKEN: ${APP_MODEL_LOCAL_BRIDGE_SHARED_TOKEN:-}
       APP_MODEL_LOCAL_BRIDGE_CHAT_MODELS: ${APP_MODEL_LOCAL_BRIDGE_CHAT_MODELS:-workbuddy}
+      # Signs the short-lived grant that lets the bridge act for one user's own provider
+      # connection. It must match ARDOR_BRIDGE_GRANT_KEY on the bridge.
+      APP_MODEL_LOCAL_BRIDGE_GRANT_KEY: ${APP_MODEL_LOCAL_BRIDGE_GRANT_KEY:-}
+      # "Sign in with ChatGPT" client. Leave the id empty for the self-registering open-source
+      # flow, which only works when the browser and the server share a machine. A public
+      # deployment needs a registered client id and an exact HTTPS callback.
+      APP_MODEL_OPENAI_CLIENT_ID: ${APP_MODEL_OPENAI_CLIENT_ID:-}
+      APP_MODEL_OPENAI_CLIENT_SECRET: ${APP_MODEL_OPENAI_CLIENT_SECRET:-}
+      APP_MODEL_OPENAI_REDIRECT_URI: ${APP_MODEL_OPENAI_REDIRECT_URI:-}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       ARDOR_API_ALLOWED_ORIGINS: ${ARDOR_API_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       ARDOR_RESUME_STORAGE: /app/data/resumes

@@ -2,6 +2,7 @@ package com.projectardor.assistant.execution.service;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -16,6 +17,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.projectardor.assistant.ReasoningDepth;
+import com.projectardor.platform.model.connection.domain.ModelConnectionSource;
+import com.projectardor.platform.model.connection.service.ModelConnectionGrantService;
+import com.projectardor.platform.model.connection.service.ModelConnectionService;
 import com.projectardor.platform.model.integrations.domain.AuxiliaryServiceType;
 import com.projectardor.platform.model.integrations.service.AuxiliaryApiConfigService;
 import com.projectardor.platform.model.llm.domain.LlmProvider;
@@ -43,15 +47,17 @@ public class AgentModelCatalogService {
     private static final String LOCAL_PREFIX = "LOCAL:";
     private static final String FREE_WORKBUDDY_MODEL = "workbuddy/cn/hy4flash-free";
     // https://learn.chatgpt.com/docs/pricing#token-rates (Standard purchased-credit rate).
-    private static final Map<String, TokenRate> CODEX_CREDIT_RATES = Map.of(
-            "codex/gpt-6.2-astra", new TokenRate(200, 10, 1000),
-            "codex/gpt-6.2-sol", new TokenRate(50, 2.5, 250),
-            "codex/gpt-6.1-sol", new TokenRate(50, 2.5, 250),
-            "codex/gpt-6.1-terra", new TokenRate(25, 1.25, 125),
-            "codex/gpt-6-astra", new TokenRate(250, 25, 1250),
-            "codex/gpt-6-sol", new TokenRate(50, 5, 250),
-            "codex/gpt-6-luna", new TokenRate(2.5, 0.25, 12.5),
-            "codex/gpt-5.6-luna", new TokenRate(5, 0.5, 30));
+    private static final Map<String, TokenRate> CODEX_CREDIT_RATES = Map.ofEntries(
+            Map.entry("codex/gpt-6.2-astra", new TokenRate(200, 10, 1000)),
+            Map.entry("codex/gpt-6.2-sol", new TokenRate(50, 2.5, 250)),
+            Map.entry("codex/gpt-6.1-sol", new TokenRate(50, 2.5, 250)),
+            Map.entry("codex/gpt-6.1-terra", new TokenRate(25, 1.25, 125)),
+            Map.entry("codex/gpt-6-astra", new TokenRate(250, 25, 1250)),
+            Map.entry("codex/gpt-6-sol", new TokenRate(50, 5, 250)),
+            Map.entry("codex/gpt-6-luna", new TokenRate(2.5, 0.25, 12.5)),
+            Map.entry("codex/gpt-5.6-luna", new TokenRate(5, 0.5, 30)),
+            Map.entry("codex/gpt-5.6-sol", new TokenRate(100, 10, 500)),
+            Map.entry("codex/gpt-5.6-terra", new TokenRate(50, 5, 300)));
     private static final int MAX_RELAY_MODELS = 300;
     private static final int MAX_CATALOG_CACHE_ENTRIES = 256;
     private static final long CATALOG_CACHE_TTL_MILLIS = 60_000;
@@ -67,6 +73,8 @@ public class AgentModelCatalogService {
     private final LlmModelDiscoveryService modelDiscoveryService;
     private final UserModelSettingsStore settingsStore;
     private final LocalBridgeUsageService localBridge;
+    private final ModelConnectionService connections;
+    private final ModelConnectionGrantService grants;
     private final ConcurrentHashMap<UUID, CatalogEntry> catalogCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, RelaySnapshot> relaySnapshots = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> descriptionRefreshAt = new ConcurrentHashMap<>();
@@ -86,17 +94,29 @@ public class AgentModelCatalogService {
         this(llmConfigService, auxiliaryConfigService, modelDiscoveryService, settingsStore, null);
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
     public AgentModelCatalogService(LlmConfigService llmConfigService,
             AuxiliaryApiConfigService auxiliaryConfigService,
             LlmModelDiscoveryService modelDiscoveryService,
             UserModelSettingsStore settingsStore,
             LocalBridgeUsageService localBridge) {
+        this(llmConfigService, auxiliaryConfigService, modelDiscoveryService, settingsStore, localBridge, null, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AgentModelCatalogService(LlmConfigService llmConfigService,
+            AuxiliaryApiConfigService auxiliaryConfigService,
+            LlmModelDiscoveryService modelDiscoveryService,
+            UserModelSettingsStore settingsStore,
+            LocalBridgeUsageService localBridge,
+            ModelConnectionService connections,
+            ModelConnectionGrantService grants) {
         this.llmConfigService = llmConfigService;
         this.auxiliaryConfigService = auxiliaryConfigService;
         this.modelDiscoveryService = modelDiscoveryService;
         this.settingsStore = settingsStore;
         this.localBridge = localBridge;
+        this.connections = connections;
+        this.grants = grants;
     }
 
     public List<Option> options(UUID userId) {
@@ -167,12 +187,15 @@ public class AgentModelCatalogService {
     private List<Option> loadOptions(UUID userId) {
         Map<String, UserModelSettingsStore.Setting> settings = settingsFor(userId);
         List<Option> options = new ArrayList<>();
+        String grant = grantFor(userId);
+        List<LocalBridgeUsageService.SourceModel> bridgeModels = bridgeModels(userId, grant);
         try {
             var primary = chatPrimary(userId);
             if (LlmConfigService.isLocalBridge(primary)) {
-                appendLocalModels(options, primary, settings);
+                appendLocalModels(options, userId, primary, settings, bridgeModels, grant);
             } else {
                 options.add(option(PRIMARY, primary, settings));
+                appendConnectionModels(options, userId, settings, bridgeModels, grant);
             }
             if (llmConfigService.sharedChatBridge().isPresent()) {
                 appendConfiguredPrimary(options, userId, settings);
@@ -188,6 +211,22 @@ public class AgentModelCatalogService {
                                 ModelReasoningPolicy.levels(new LlmConfigService.LlmRuntimeConfig(
                                         LlmProvider.OPENAI_COMPATIBLE, "https://example.invalid", "unknown", "redacted")))));
         return List.copyOf(options);
+    }
+
+    /**
+     * Builds the signed grant that lets the bridge act for this user. It carries only that
+     * user's own provider credentials, so one account can never spend another account's quota.
+     */
+    private String grantFor(UUID userId) {
+        if (connections == null || grants == null) return null;
+        return connections.grantFor(userId);
+    }
+
+    private List<LocalBridgeUsageService.SourceModel> bridgeModels(UUID userId, String grant) {
+        if (localBridge == null) return List.of();
+        return llmConfigService.localBridgeEndpoint()
+                .map(endpoint -> localBridge.models(endpoint, grant))
+                .orElse(List.of());
     }
 
     private LlmConfigService.LlmRuntimeConfig chatPrimary(UUID userId) {
@@ -206,10 +245,9 @@ public class AgentModelCatalogService {
         }
     }
 
-    private void appendLocalModels(List<Option> options, LlmConfigService.LlmRuntimeConfig primary,
-            Map<String, UserModelSettingsStore.Setting> settings) {
-        var models = localBridge == null ? List.<LocalBridgeUsageService.SourceModel>of()
-                : localBridge.models(primary);
+    private void appendLocalModels(List<Option> options, UUID userId, LlmConfigService.LlmRuntimeConfig primary,
+            Map<String, UserModelSettingsStore.Setting> settings,
+            List<LocalBridgeUsageService.SourceModel> models, String grant) {
         Set<String> seen = new LinkedHashSet<>();
         String selectedId = "workbuddy".equals(primary.model()) ? FREE_WORKBUDDY_MODEL : primary.model();
         var primaryModel = models.stream().filter(model -> model != null && (selectedId.equals(model.id())
@@ -227,9 +265,65 @@ public class AgentModelCatalogService {
                     || !model.id().startsWith(model.source() + "/")
                     || !model.source().equals(LlmConfigService.localModelSource(model.id()))
                     || !seen.add(model.id())) continue;
-            options.add(option(LOCAL_PREFIX + model.id(), localConfig(primary, model.id()), settings,
-                    model.name(), Boolean.TRUE.equals(model.available()), model.creditMultiplier(), model.id()));
+            options.add(option(LOCAL_PREFIX + model.id(), modelConfig(userId, primary, model.id(), grant), settings,
+                    model.name(), Boolean.TRUE.equals(model.available()), model.creditMultiplier(), model.id(),
+                    userOwned(model, userId)));
         }
+    }
+
+    /** True when the model belongs to a connection this user owns. */
+    private boolean userOwned(LocalBridgeUsageService.SourceModel model, UUID userId) {
+        return model != null && model.source() != null && connectedSources(userId).contains(model.source());
+    }
+
+    /** Lists the models of the user's own connections when the chat route is not the bridge. */
+    private void appendConnectionModels(List<Option> options, UUID userId,
+            Map<String, UserModelSettingsStore.Setting> settings,
+            List<LocalBridgeUsageService.SourceModel> models, String grant) {
+        Set<String> connected = connectedSources(userId);
+        if (connected.isEmpty() || grant == null) return;
+        Set<String> seen = new LinkedHashSet<>();
+        for (var model : models) {
+            if (model == null || model.id() == null || model.source() == null
+                    || !connected.contains(model.source())
+                    || !model.id().startsWith(model.source() + "/")
+                    || !seen.add(model.id())) continue;
+            options.add(option(LOCAL_PREFIX + model.id(), modelConfig(userId, null, model.id(), grant), settings,
+                    model.name(), Boolean.TRUE.equals(model.available()), model.creditMultiplier(), model.id(), true));
+        }
+    }
+
+    /** The sources this user has an active connection for. */
+    private Set<String> connectedSources(UUID userId) {
+        if (connections == null) return Set.of();
+        Set<String> connected = new LinkedHashSet<>();
+        for (ModelConnectionSource source : ModelConnectionSource.values()) {
+            connections.connection(userId, source)
+                    .filter(connection -> connection.usable())
+                    .ifPresent(connection -> connected.add(source.id()));
+        }
+        return connected;
+    }
+
+    /**
+     * The runtime configuration of one listed model. A model of the user's own connection is
+     * reached through the bridge with that user's grant, so the request spends that user's
+     * quota and not the deployment's.
+     */
+    private LlmConfigService.LlmRuntimeConfig modelConfig(UUID userId, LlmConfigService.LlmRuntimeConfig primary,
+            String modelId, String grant) {
+        String source = LlmConfigService.localModelSource(modelId);
+        if (grant != null && source != null && connectedSources(userId).contains(source)) {
+            var endpoint = llmConfigService.localBridgeEndpoint().orElse(null);
+            if (endpoint != null) {
+                return new LlmConfigService.LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                        endpoint.baseUrl(), modelId, grant);
+            }
+        }
+        return primary == null
+                ? new LlmConfigService.LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                        "https://example.invalid", modelId, "unknown")
+                : localConfig(primary, modelId);
     }
 
     public List<Option> updateSettings(UUID userId, List<SettingsUpdate> updates) {
@@ -274,12 +368,23 @@ public class AgentModelCatalogService {
             String model = choice.strip().substring(LOCAL_PREFIX.length());
             if (!model.contains("/")) model = model.toLowerCase(Locale.ROOT);
             String optionId = LOCAL_PREFIX + model;
+            // The model has to be in this user's own catalog. A model id alone never grants access.
             boolean allowed = !model.contains("/") || options(userId).stream()
                     .anyMatch(option -> option.available() && option.id().equals(optionId));
-            if (!allowed || !llmConfigService.localBridgeChatEnabled(primary, model)) {
+            if (!allowed) {
+                throw new IllegalArgumentException("该模型不在你当前连接的可用目录中");
+            }
+            String source = LlmConfigService.localModelSource(model);
+            if (source != null && connectedSources(userId).contains(source)) {
+                String grant = grantFor(userId);
+                if (grant != null) {
+                    return new Resolved(optionId, modelConfig(userId, primary, model, grant));
+                }
+            }
+            if (!llmConfigService.localBridgeChatEnabled(primary, model)) {
                 throw new IllegalArgumentException("本机聊天模型尚未启用");
             }
-            return new Resolved(LOCAL_PREFIX + model, localConfig(primary, model));
+            return new Resolved(optionId, localConfig(primary, model));
         }
         if (normalized.startsWith(FALLBACK_PREFIX)) {
             var fallback = auxiliaryConfigService.runtimeConfig(userId, AuxiliaryServiceType.FALLBACK_LLM)
@@ -416,11 +521,21 @@ public class AgentModelCatalogService {
 
     private Option option(String id, LlmConfigService.LlmRuntimeConfig config,
             Map<String, UserModelSettingsStore.Setting> settings) {
-        return option(id, config, settings, null, true, null, config.model());
+        return option(id, config, settings, null, true, null, config.model(), false);
     }
 
     private Option option(String id, LlmConfigService.LlmRuntimeConfig config,
             Map<String, UserModelSettingsStore.Setting> settings, String discoveredName, boolean available, Double creditMultiplier, String modelId) {
+        return option(id, config, settings, discoveredName, available, creditMultiplier, modelId, false);
+    }
+
+    /**
+     * @param userOwned the model belongs to the user's own provider connection, so the deployment
+     *     does not have to publish that source for the user to reach it.
+     */
+    private Option option(String id, LlmConfigService.LlmRuntimeConfig config,
+            Map<String, UserModelSettingsStore.Setting> settings, String discoveredName, boolean available,
+            Double creditMultiplier, String modelId, boolean userOwned) {
         String settingsKey = ModelConfigFingerprint.of(config);
         UserModelSettingsStore.Setting setting = settings.get(settingsKey);
         boolean local = LlmConfigService.isLocalBridge(config);
@@ -430,8 +545,10 @@ public class AgentModelCatalogService {
         if (label == null || label.isBlank()) {
             label = isFreeWorkbuddy(config.model()) ? "WorkBuddy HY4 Flash Free" : config.model();
         }
+        boolean reachable = available && (userOwned || !local
+                || llmConfigService.localBridgeChatEnabled(config, config.model()));
         return new Option(id, label, config.provider().name(),
-                available && (!local || llmConfigService.localBridgeChatEnabled(config, config.model())),
+                reachable,
                 !local && ModelReasoningPolicy.resolve(config, ReasoningDepth.AUTO).nativeControl(),
                 ModelReasoningPolicy.levels(config), AgentImageModelPolicy.supports(config),
                 setting == null || setting.visible(),
@@ -439,7 +556,25 @@ public class AgentModelCatalogService {
                 setting == null ? null : setting.contextWindowTokens(),
                 settingsKey, local, source, creditMultiplier,
                 "codex".equals(source) ? CODEX_CREDIT_RATES.get(modelId) : null,
-                isFreeWorkbuddy(config.model()));
+                isFreeWorkbuddy(config.model()),
+                connectionLabel(source, config.baseUrl()));
+    }
+
+    /**
+     * The name of the connection a model belongs to. An API key of the OpenAI platform is not a
+     * ChatGPT subscription, so the two never share a name.
+     */
+    private static String connectionLabel(String source, String baseUrl) {
+        if ("codex".equals(source)) return "Codex";
+        if ("qoder".equals(source)) return "Qoder";
+        if ("workbuddy".equals(source)) return "WorkBuddy";
+        String host = host(baseUrl);
+        if (host.endsWith("openai.com")) return "OpenAI API";
+        if (host.endsWith("deepseek.com")) return "DeepSeek";
+        if (host.endsWith("anthropic.com")) return "Anthropic";
+        if (host.endsWith("qoder.com")) return "Qoder";
+        if (host.endsWith("workbuddy.cn")) return "WorkBuddy";
+        return "relay".equals(source) ? "Relay" : "Primary connection";
     }
 
     private static boolean isFreeWorkbuddy(String model) {
@@ -460,15 +595,15 @@ public class AgentModelCatalogService {
 
     public record Option(String id, String label, String provider, boolean available, boolean nativeControl,
             List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput, boolean visible,
-            String thinkingEffort, Long contextWindowTokens, String settingsKey, boolean textOnly, String source, Double creditMultiplier, TokenRate tokenRate, boolean free) {
+            String thinkingEffort, Long contextWindowTokens, String settingsKey, boolean textOnly, String source, Double creditMultiplier, TokenRate tokenRate, boolean free, String sourceLabel) {
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary", null, null, false);
+            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary", null, null, false, null);
         }
 
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary", null, null, false);
+            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary", null, null, false, null);
         }
     }
 

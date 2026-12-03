@@ -77,6 +77,14 @@ try {
       descriptionRequests++;
       return route.fulfill({ status: 500, json: {} });
     }
+    else if (path === "/api/model-connections") {
+      body = [
+        { source: "codex", status: "ACTIVE", accountLabel: "owner@example.com", region: "GLOBAL",
+          connected: true, planUsage: true, lastError: null, credentialExpiresAt: 1_800_000_000_000 },
+        { source: "qoder", status: "NONE", accountLabel: null, region: "GLOBAL",
+          connected: false, planUsage: false, lastError: null, credentialExpiresAt: null },
+      ];
+    }
     else if (path === "/api/agent/models/source-usage") {
       body = {
         codex: { windows: [{ remainingPercent: 88, windowMinutes: 300, resetsAt: 1_800_000_000 }] },
@@ -372,6 +380,11 @@ try {
     "Thinking depth must no longer occupy an inline picker row");
   await depth.getByRole("button", { name: "Manage models", exact: true }).click();
   const manage = page.getByRole("dialog", { name: "Manage models" });
+  const connections = manage.getByRole("region", { name: "Account connections", exact: true });
+  await connections.getByText("owner@example.com", { exact: true }).waitFor();
+  await connections.getByRole("button", { name: "Connect Qoder", exact: true }).waitFor();
+  assert.equal(await connections.getByRole("button", { name: "Connect Codex", exact: true }).count(), 0,
+    "A connected Codex account must offer disconnect, not a second connect");
   assert.equal(await manage.locator("[data-model-setting]").count(), 8,
     "Catalog entries resolving to one configuration must collapse into one settings row");
   await manage.getByTitle(/Shared by 2 entries/).waitFor();

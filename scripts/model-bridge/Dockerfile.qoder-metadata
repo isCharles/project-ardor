@@ -5,6 +5,7 @@ RUN npm install --global @qodercn-ai/qoderclicn@1.1.90 \
     && mkdir -p /qoder-auth /workspace \
     && chown 10001:10001 /qoder-auth /workspace
 COPY qoder-metadata.mjs /opt/ardor/qoder-metadata.mjs
+COPY qoder-infer.mjs /opt/ardor/qoder-infer.mjs
 USER 10001:10001
 WORKDIR /workspace
 ENTRYPOINT ["node", "/opt/ardor/qoder-metadata.mjs"]

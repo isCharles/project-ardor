@@ -1,4 +1,8 @@
-import { qodercliAuth, query } from "@qodercn-ai/qodercn-agent-sdk";
+import { accessTokenFromEnv, qodercliAuth, query } from "@qodercn-ai/qodercn-agent-sdk";
+
+// A personal access token identifies one Qoder user. Without one the probe falls back to the
+// login state of the deployment account, which is how the operator's own models are read.
+const auth = process.env.QODERCN_PERSONAL_ACCESS_TOKEN ? accessTokenFromEnv() : qodercliAuth();
 
 let releaseInput;
 async function* noPrompt() {
@@ -7,7 +11,7 @@ async function* noPrompt() {
 
 const session = query({
   prompt: noPrompt(),
-  options: { auth: qodercliAuth(), settingSources: [], tools: [], skills: [],
+  options: { auth, settingSources: [], tools: [], skills: [],
     strictMcpConfig: true, mcpServers: {}, persistSession: false,
     pathToQoderCLIExecutable: "/usr/local/bin/qoderclicn", proxy: process.env.HTTPS_PROXY },
 });
