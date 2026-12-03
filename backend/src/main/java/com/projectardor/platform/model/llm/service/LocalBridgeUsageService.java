@@ -39,7 +39,12 @@ public class LocalBridgeUsageService {
     public Optional<SourceUsage> usage(UUID userId, String source, String grant) {
         if (!"codex".equals(source) && !"qoder".equals(source)) return Optional.empty();
         try {
-            var config = configs.sharedChatBridge().orElseGet(() -> configs.getRuntimeConfig(userId));
+            // A per-user grant always addresses the bridge, whether or not the deployment
+            // publishes that source as a shared route.
+            var config = grant != null
+                    ? configs.localBridgeEndpoint().orElseGet(() -> configs.sharedChatBridge()
+                            .orElseGet(() -> configs.getRuntimeConfig(userId)))
+                    : configs.sharedChatBridge().orElseGet(() -> configs.getRuntimeConfig(userId));
             if (!configs.localBridgeChatEnabled(config, source) && grant == null) return Optional.empty();
             String json = localClient.get().uri(config.baseUrl() + "/ardor/" + source + "-usage")
                     .headers(headers -> headers.setBearerAuth(grant != null ? grant : config.apiKey()))

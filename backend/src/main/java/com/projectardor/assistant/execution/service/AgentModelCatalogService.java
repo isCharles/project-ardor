@@ -218,14 +218,8 @@ public class AgentModelCatalogService {
      * user's own provider credentials, so one account can never spend another account's quota.
      */
     private String grantFor(UUID userId) {
-        if (connections == null || grants == null || !grants.enabled()) return null;
-        Map<ModelConnectionSource, String> credentials = new LinkedHashMap<>();
-        connections.codexCredential(userId)
-                .ifPresent(credential -> credentials.put(ModelConnectionSource.CODEX, credential.accessToken()));
-        connections.qoderCredential(userId)
-                .ifPresent(credential -> credentials.put(ModelConnectionSource.QODER, credential.personalAccessToken()));
-        if (credentials.isEmpty()) return null;
-        return grants.issue(userId, credentials);
+        if (connections == null || grants == null) return null;
+        return connections.grantFor(userId);
     }
 
     private List<LocalBridgeUsageService.SourceModel> bridgeModels(UUID userId, String grant) {

@@ -443,6 +443,10 @@ class AgentModelCatalogServiceTests {
         var grants = new ModelConnectionGrantService(new tools.jackson.databind.ObjectMapper());
         org.springframework.test.util.ReflectionTestUtils.setField(grants, "grantKey",
                 "grant-key-that-is-long-enough-1234");
+        when(connections.grantFor(eq(first))).thenReturn(
+                grants.issue(first, Map.of(ModelConnectionSource.CODEX, "first-token")));
+        when(connections.grantFor(eq(second))).thenReturn(
+                grants.issue(second, Map.of(ModelConnectionSource.CODEX, "second-token")));
         var catalog = new AgentModelCatalogService(llm, auxiliary, discovery, null, bridge, connections, grants);
 
         // The bridge reports the catalog of whichever account the grant names.

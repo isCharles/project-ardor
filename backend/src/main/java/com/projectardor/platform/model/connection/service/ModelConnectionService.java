@@ -2,6 +2,7 @@ package com.projectardor.platform.model.connection.service;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -27,13 +28,36 @@ public class ModelConnectionService {
     private final ApiKeyCipher cipher;
     private final ObjectMapper mapper;
     private final CodexOAuthService codexOauth;
+    private final ModelConnectionGrantService grants;
 
     public ModelConnectionService(ModelConnectionStore store, ApiKeyCipher cipher, ObjectMapper mapper,
             CodexOAuthService codexOauth) {
+        this(store, cipher, mapper, codexOauth, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ModelConnectionService(ModelConnectionStore store, ApiKeyCipher cipher, ObjectMapper mapper,
+            CodexOAuthService codexOauth, ModelConnectionGrantService grants) {
         this.store = store;
         this.cipher = cipher;
         this.mapper = mapper;
         this.codexOauth = codexOauth;
+        this.grants = grants;
+    }
+
+    /**
+     * The signed grant that lets the bridge act for this user. It carries only that user's own
+     * provider credentials, so one account can never spend another account's quota.
+     */
+    public String grantFor(UUID userId) {
+        if (grants == null || !grants.enabled()) return null;
+        Map<ModelConnectionSource, String> credentials = new java.util.LinkedHashMap<>();
+        codexCredential(userId)
+                .ifPresent(credential -> credentials.put(ModelConnectionSource.CODEX, credential.accessToken()));
+        qoderCredential(userId)
+                .ifPresent(credential -> credentials.put(ModelConnectionSource.QODER, credential.personalAccessToken()));
+        if (credentials.isEmpty()) return null;
+        return grants.issue(userId, credentials);
     }
 
     @Transactional(readOnly = true)
