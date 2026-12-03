@@ -81,6 +81,20 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(server.Failure, "unexpected_workbuddy_model"):
                 server.complete(body, lambda: True)
 
+    def test_codex_usage_exposes_only_valid_remaining_windows(self):
+        account = {"account": {"email": "fixture@ardor.invalid"}}
+        usage = {"rateLimits": {
+            "primary": {"usedPercent": 37.5, "windowDurationMins": 300, "resetsAt": 2000},
+            "secondary": {"usedPercent": -10, "windowDurationMins": 10080, "resetsAt": 3000},
+            "credits": {"balance": "unshared account field"},
+        }}
+        with patch.object(server, "spawn_codex"), patch.object(server, "stop"), patch.object(server, "Rpc") as rpc:
+            rpc.return_value.call.side_effect = [{}, account, usage]
+            result = server.codex_source_usage(lambda: True)
+        self.assertEqual(result["source"], "codex")
+        self.assertEqual(result["windows"], [{"remainingPercent": 62.5, "windowMinutes": 300, "resetsAt": 2000}])
+        self.assertEqual(set(result), {"source", "windows", "observedAt"})
+
     def test_qoder_container_requires_internal_network_and_keeps_workdir_read_only(self):
         env = {"ARDOR_BRIDGE_QODER_DOCKER_NETWORK": "private-models",
                "ARDOR_BRIDGE_QODER_DOCKER_AUTH_VOLUME": "qoder-auth",

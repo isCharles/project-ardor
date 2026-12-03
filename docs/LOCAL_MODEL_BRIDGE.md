@@ -40,3 +40,7 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 Codex 候选预检：专用目录尚未登录，真实适配器返回 codex_login_required。独立启动 app-server 并创建无推理的临时线程，返回 gpt-6.2-sol、readOnly、networkAccess=false，退出后子进程已清理。
 
 共享网关恢复验证：Sera 和 Ardor 使用各自启用的受管 Key。恢复后 Ardor 扩展候选桥接实测仍返回 workbuddy/hy4flash-free。两条路由共用现有国内 WorkBuddy 出口，未启用自动付费回退。旧的停用条目不参与配置。
+
+Codex 登录后复测：独立候选端口 13093（前端）、18093（后端）与 18768（本机桥接）。真实合成聊天返回 codex/gpt-6.2-sol，运行已持久化为 COMPLETED，桥接有实际 token 用量。账户额度探针确认能读取两个时间窗口的使用百分比和重置时间。
+
+模型菜单按实际来源分组。Codex 分组显示来自 account/rateLimits/read 的剩余额度百分比，悬停查看重置时间。WorkBuddy 免费路由显示实测 0 积分。其他接入来源的余额与逐模型费率仍无验证过的数据接口。新增 13 个本地 SVG 及上游许可。

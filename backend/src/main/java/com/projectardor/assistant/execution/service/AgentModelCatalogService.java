@@ -348,6 +348,7 @@ public class AgentModelCatalogService {
         String settingsKey = ModelConfigFingerprint.of(config);
         UserModelSettingsStore.Setting setting = settings.get(settingsKey);
         boolean local = LlmConfigService.isLocalBridge(config);
+        String source = local ? config.model() : id.startsWith(FALLBACK) ? "relay" : "primary";
         return new Option(id, local ? LOCAL_LABELS.get(config.model()) : config.model(), config.provider().name(),
                 !local || llmConfigService.localBridgeChatEnabled(config, config.model()),
                 !local && ModelReasoningPolicy.resolve(config, ReasoningDepth.AUTO).nativeControl(),
@@ -355,7 +356,7 @@ public class AgentModelCatalogService {
                 setting == null || setting.visible(),
                 setting == null ? "AUTO" : setting.thinkingEffort(),
                 setting == null ? null : setting.contextWindowTokens(),
-                settingsKey, local);
+                settingsKey, local, source);
     }
 
     private LlmConfigService.LlmRuntimeConfig fallback(AuxiliaryApiConfigService.AuxiliaryRuntimeConfig config) {
@@ -370,15 +371,15 @@ public class AgentModelCatalogService {
 
     public record Option(String id, String label, String provider, boolean available, boolean nativeControl,
             List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput, boolean visible,
-            String thinkingEffort, Long contextWindowTokens, String settingsKey, boolean textOnly) {
+            String thinkingEffort, Long contextWindowTokens, String settingsKey, boolean textOnly, String source) {
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null, false);
+            this(id, label, provider, available, nativeControl, reasoningLevels, false, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary");
         }
 
         public Option(String id, String label, String provider, boolean available, boolean nativeControl,
                 List<ModelReasoningPolicy.Level> reasoningLevels, boolean imageInput) {
-            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null, false);
+            this(id, label, provider, available, nativeControl, reasoningLevels, imageInput, true, "AUTO", null, null, false, id.startsWith(FALLBACK) ? "relay" : "primary");
         }
     }
 

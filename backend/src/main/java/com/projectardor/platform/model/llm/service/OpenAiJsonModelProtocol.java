@@ -15,7 +15,7 @@ public class OpenAiJsonModelProtocol implements JsonModelProtocol {
     public OpenAiJsonModelProtocol(ObjectMapper mapper,RestClient.Builder clients) {this.mapper=mapper;this.clients=clients;}
     @Override public LlmProvider provider(){return LlmProvider.OPENAI_COMPATIBLE;}
     @Override public LlmGateway.LlmResult complete(LlmConfigService.LlmRuntimeConfig config,String systemPrompt,String userPrompt) throws Exception {
-        var builder = LlmConfigService.isLocalBridge(config) ? localClient() : clients.clone();
+        var builder = LlmConfigService.isLocalBridge(config) ? localClient(java.time.Duration.ofSeconds(115)) : clients.clone();
         var client=builder.defaultHeader("Authorization","Bearer "+config.apiKey()).build();
         var body=Map.of("model",config.model(),"temperature",0.2,"messages",List.of(
                 Map.of("role","system","content",systemPrompt),Map.of("role","user","content",userPrompt)));
@@ -26,13 +26,13 @@ public class OpenAiJsonModelProtocol implements JsonModelProtocol {
         return JsonModelProtocol.result(root.path("choices").path(0).path("message").path("content").asText(),
                 root.path("model").asText(config.model()), usage(root.path("usage")));
     }
-    private static RestClient.Builder localClient() {
+    static RestClient.Builder localClient(java.time.Duration readTimeout) {
         var http = java.net.http.HttpClient.newBuilder()
                 .proxy(java.net.ProxySelector.of(null))
                 .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
                 .connectTimeout(java.time.Duration.ofSeconds(5)).build();
         var factory = new org.springframework.http.client.JdkClientHttpRequestFactory(http);
-        factory.setReadTimeout(java.time.Duration.ofSeconds(115));
+        factory.setReadTimeout(readTimeout);
         return RestClient.builder().requestFactory(factory);
     }
     private static LlmGateway.Usage usage(tools.jackson.databind.JsonNode usage) {

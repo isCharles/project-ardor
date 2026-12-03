@@ -1,6 +1,7 @@
 package com.projectardor.assistant.execution.web;
 
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -13,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.projectardor.assistant.execution.service.AgentModelCatalogService;
 import com.projectardor.assistant.execution.service.AgentModelDescriptionService;
 import com.projectardor.platform.identity.auth.security.ArdorPrincipal;
+import com.projectardor.platform.model.llm.service.LocalBridgeUsageService;
 
 @RestController
 @RequestMapping("/api/agent/models")
@@ -20,15 +22,23 @@ public class AgentModelCatalogController {
 
     private final AgentModelCatalogService catalog;
     private final AgentModelDescriptionService descriptions;
+    private final LocalBridgeUsageService localUsage;
 
-    public AgentModelCatalogController(AgentModelCatalogService catalog, AgentModelDescriptionService descriptions) {
+    public AgentModelCatalogController(AgentModelCatalogService catalog, AgentModelDescriptionService descriptions,
+            LocalBridgeUsageService localUsage) {
         this.catalog = catalog;
         this.descriptions = descriptions;
+        this.localUsage = localUsage;
     }
 
     @GetMapping
     public List<AgentModelCatalogService.Option> options(@AuthenticationPrincipal ArdorPrincipal principal) {
         return catalog.options(principal.userId());
+    }
+
+    @GetMapping("/source-usage")
+    public Map<String, LocalBridgeUsageService.SourceUsage> sourceUsage(@AuthenticationPrincipal ArdorPrincipal principal) {
+        return localUsage.codexUsage(principal.userId()).map(usage -> Map.of("codex", usage)).orElseGet(Map::of);
     }
 
     @PostMapping("/description")

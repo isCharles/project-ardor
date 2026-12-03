@@ -188,7 +188,7 @@ class Rpc:
             deferred.append(event)
 
 
-def codex(messages, output_format, alive):
+def codex_environment():
     env = private_env()
     home = Path(setting("CODEX_HOME")).resolve()
     if home == (Path.home() / ".codex").resolve() or not home.is_dir():
@@ -197,12 +197,50 @@ def codex(messages, output_format, alive):
     if config.exists() and tomllib.loads(config.read_text(encoding="utf-8")):
         raise Failure("codex_home_config_must_be_empty", 503)
     env["CODEX_HOME"] = str(home)
-    model = setting("CODEX_MODEL")
-    with tempfile.TemporaryDirectory(prefix="ardor-codex-") as cwd:
-        proc = spawn([setting("CODEX_EXE"), "app-server", "-c", 'sandbox_mode="read-only"',
+    return env
+
+
+def spawn_codex(cwd):
+    return spawn([setting("CODEX_EXE"), "app-server", "-c", 'sandbox_mode="read-only"',
                       "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
                       "-c", "features.shell_tool=false", "-c", "features.skip_host_skill_discovery=true",
-                      "-c", "features.omit_skill_descriptions=true"], cwd, env)
+                      "-c", "features.omit_skill_descriptions=true"], cwd, codex_environment())
+
+
+def codex_source_usage(alive):
+    with tempfile.TemporaryDirectory(prefix="ardor-codex-usage-") as cwd:
+        proc = spawn_codex(cwd)
+        rpc = Rpc(proc, alive)
+        rpc.deadline = time.monotonic() + 12
+        try:
+            rpc.call("initialize", {"clientInfo": {"name": "ardor_model_bridge", "version": "1"},
+                                    "capabilities": {"experimentalApi": True}})
+            rpc.send("initialized", {})
+            if not rpc.call("account/read", {}).get("account"):
+                raise Failure("codex_login_required", 503)
+            raw = rpc.call("account/rateLimits/read", {}).get("rateLimits") or {}
+            windows = []
+            for slot in ("primary", "secondary"):
+                window = raw.get(slot)
+                if not isinstance(window, dict):
+                    continue
+                used = window.get("usedPercent")
+                duration = window.get("windowDurationMins")
+                resets = window.get("resetsAt")
+                if (type(used) not in (int, float) or not 0 <= used <= 100
+                        or type(duration) is not int or duration < 1):
+                    continue
+                windows.append({"remainingPercent": round(100 - used, 2), "windowMinutes": duration,
+                                "resetsAt": resets if type(resets) is int else None})
+            return {"source": "codex", "windows": windows, "observedAt": int(time.time())}
+        finally:
+            stop(proc)
+
+
+def codex(messages, output_format, alive):
+    model = setting("CODEX_MODEL")
+    with tempfile.TemporaryDirectory(prefix="ardor-codex-") as cwd:
+        proc = spawn_codex(cwd)
         rpc = Rpc(proc, alive)
         thread_id = turn_id = None
         finished_turn = False
@@ -450,6 +488,27 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= LIMIT:
             raise Failure("invalid_length", 413)
         return self.rfile.read(length)
+
+    def do_GET(self):
+        if self.path != "/v1/ardor/codex-usage":
+            self.send_json(404, {"error": {"code": "not_found"}})
+            return
+        supplied = self.headers.get("Authorization", "").encode()
+        if not hmac.compare_digest(supplied, ("Bearer " + self.server.token).encode()):
+            self.send_json(401, {"error": {"code": "unauthorized"}})
+            return
+        if not self.server.capacity.acquire(blocking=False):
+            self.send_json(429, {"error": {"code": "bridge_busy"}})
+            return
+        try:
+            self.send_json(200, codex_source_usage(self.alive))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Failure as exc:
+            if exc.status != 499:
+                self.send_json(exc.status, {"error": {"code": exc.code}})
+        finally:
+            self.server.capacity.release()
 
     def do_POST(self):
         route = "unresolved"

@@ -1,6 +1,19 @@
 import { Cpu } from "lucide-react";
 
 const iconRules: Array<[RegExp, string, string]> = [
+  [/workbuddy/i, "workbuddy-color.svg", "#e4f7f0"],
+  [/\bcodex\b/i, "codex-color.svg", "#eef0ff"],
+  [/\bqoder\b/i, "qoder-color.svg", "#eee9fb"],
+  [/hunyuan|hy4[-_]?flash/i, "hunyuan-color.svg", "#e8f5ff"],
+  [/minimax|minimax-m2|abab/i, "minimax-color.svg", "#fdeef0"],
+  [/stepfun|(?:^|[-/])step[-/]?(?:[1-9])/i, "stepfun-color.svg", "#eef1ff"],
+  [/cohere|(?:^|[-/])command-[ar]/i, "cohere-color.svg", "#e8f5ef"],
+  [/perplexity|(?:^|[-/])sonar(?:[-/]|$)/i, "perplexity-color.svg", "#e7f7f7"],
+  [/nvidia|nemotron/i, "nvidia-color.svg", "#eff7e4"],
+  [/(?:^|[-/])yi(?:[-/]|$)|01\.ai/i, "yi-color.svg", "#f1eef9"],
+  [/wenxin|ernie/i, "wenxin-color.svg", "#e9f1ff"],
+  [/xiaomi|mimo/i, "xiaomimimo.svg", "#f2eff2"],
+  [/baichuan/i, "baichuan-color.svg", "#edf4ff"],
   [/(?:^|[/:\s-])(?:gpt|chatgpt|o[134])(?:[/:\s-]|$)|openai/i, "lobe-openai.svg", "#e7f6ec"],
   [/claude|anthropic|opus|sonnet|haiku/i, "color-claude.svg", "#fdf0e8"],
   [/deepseek/i, "color-deepseek.svg", "#e8f1ff"],
