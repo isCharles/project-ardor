@@ -17,7 +17,7 @@ const timeout = setTimeout(() => {
   releaseInput?.();
   session.close();
   process.exit(1);
-}, 12_000);
+}, 20_000);
 try {
   await session.initializationResult();
   phase = "read";

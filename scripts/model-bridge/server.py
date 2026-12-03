@@ -459,6 +459,7 @@ def codex_catalog(alive):
 
 
 QODER_METADATA = None
+QODER_METADATA_REFRESHED_AT = None
 QODER_METADATA_LOCK = threading.Lock()
 
 
@@ -469,7 +470,7 @@ def qoder_catalog_output(alive, image=None):
         command = qoder_container(docker, name, image)
         proc = spawn(command if image else command + ["--list-models"], cwd, private_env())
         try:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + (22 if image else 8)
             while True:
                 check(deadline, alive)
                 try:
@@ -487,19 +488,22 @@ def qoder_catalog_output(alive, image=None):
 
 
 def qoder_metadata(alive):
-    global QODER_METADATA
+    global QODER_METADATA, QODER_METADATA_REFRESHED_AT
     image = setting("QODER_METADATA_IMAGE")
     with QODER_METADATA_LOCK:
-        if QODER_METADATA and int(time.time() * 1000) - QODER_METADATA["observedAt"] < 60_000:
+        if QODER_METADATA_REFRESHED_AT is None or time.monotonic() - QODER_METADATA_REFRESHED_AT >= 60:
+            try:
+                data = decode(qoder_catalog_output(alive, image))
+            except Failure as exc:
+                if exc.status == 499:
+                    raise
+            else:
+                QODER_METADATA = data | {"observedAt": int(time.time() * 1000)}
+            QODER_METADATA_REFRESHED_AT = time.monotonic()
+        now = int(time.time() * 1000)
+        if QODER_METADATA and now - QODER_METADATA["observedAt"] < 300_000:
             return QODER_METADATA
-        try:
-            data = decode(qoder_catalog_output(alive, image))
-        except Failure as exc:
-            if exc.status == 499:
-                raise
-            data = {}
-        QODER_METADATA = data | {"observedAt": int(time.time() * 1000)}
-        return QODER_METADATA
+        return {"observedAt": now}
 
 
 def qoder_option(model, name, available=True, rate=None):

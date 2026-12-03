@@ -70,6 +70,17 @@ class BridgeTests(unittest.TestCase):
                                 (None, None), (True, None), ("0 credits", None)]:
             self.assertEqual(server.credit_multiplier(value), expected)
 
+    def test_qoder_metadata_reuses_recent_provider_data_after_refresh_timeout(self):
+        cached = {"models": [{"id": "auto", "creditMultiplier": 0.3}], "observedAt": 100_000}
+        with patch.object(server, "QODER_METADATA", cached), patch.object(server, "QODER_METADATA_REFRESHED_AT", 100), \
+                patch.dict(os.environ, {"ARDOR_BRIDGE_QODER_METADATA_IMAGE": "fixture"}), \
+                patch.object(server.time, "time", return_value=170), \
+                patch.object(server.time, "monotonic", return_value=170), \
+                patch.object(server, "qoder_catalog_output", side_effect=server.Failure("model_timeout", 504)) as load:
+            self.assertEqual(server.qoder_metadata(lambda: True), cached)
+            self.assertEqual(server.qoder_metadata(lambda: True), cached)
+            load.assert_called_once()
+
     def test_paid_workbuddy_requires_a_separate_key_and_opt_in(self):
         with patch.dict(os.environ, {"ARDOR_BRIDGE_WORKBUDDY_ALLOW_PAID": "true"}, clear=True):
             with self.assertRaisesRegex(server.Failure, "workbuddy_paid_model_not_enabled"):

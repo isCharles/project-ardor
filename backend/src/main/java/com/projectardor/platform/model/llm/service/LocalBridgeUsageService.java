@@ -18,8 +18,8 @@ public class LocalBridgeUsageService {
 
     private final LlmConfigService configs;
     private final ObjectMapper mapper;
-    private final RestClient localClient = OpenAiJsonModelProtocol.localClient(Duration.ofSeconds(15)).build();
-    private final RestClient catalogClient = OpenAiJsonModelProtocol.localClient(Duration.ofSeconds(30)).build();
+    private final RestClient localClient = OpenAiJsonModelProtocol.localClient(Duration.ofSeconds(25)).build();
+    private final RestClient catalogClient = OpenAiJsonModelProtocol.localClient(Duration.ofSeconds(40)).build();
 
     public LocalBridgeUsageService(LlmConfigService configs, ObjectMapper mapper) {
         this.configs = configs;
