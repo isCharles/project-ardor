@@ -1,8 +1,15 @@
 import { accessTokenFromEnv, query } from "@qodercn-ai/qodercn-agent-sdk";
 
 // One-shot inference for a single Qoder user. The personal access token arrives in the
-// environment of this container and is never written to disk.
-const prompt = process.argv[2];
+// environment of this container and is never written to disk. The prompt arrives on standard
+// input, because the container command ends at the script path and carries no argument.
+async function readPrompt() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const prompt = (await readPrompt()).trim();
 if (!prompt) {
   console.error("Qoder inference needs a prompt");
   process.exit(2);

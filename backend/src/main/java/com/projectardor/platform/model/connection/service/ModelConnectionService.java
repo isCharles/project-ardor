@@ -7,7 +7,9 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.projectardor.platform.model.connection.domain.ModelConnection;
 import com.projectardor.platform.model.connection.domain.ModelConnectionSource;
@@ -29,20 +31,28 @@ public class ModelConnectionService {
     private final ObjectMapper mapper;
     private final CodexOAuthService codexOauth;
     private final ModelConnectionGrantService grants;
+    private final TransactionTemplate transactions;
 
     public ModelConnectionService(ModelConnectionStore store, ApiKeyCipher cipher, ObjectMapper mapper,
             CodexOAuthService codexOauth) {
-        this(store, cipher, mapper, codexOauth, null);
+        this(store, cipher, mapper, codexOauth, null, null);
+    }
+
+    public ModelConnectionService(ModelConnectionStore store, ApiKeyCipher cipher, ObjectMapper mapper,
+            CodexOAuthService codexOauth, ModelConnectionGrantService grants) {
+        this(store, cipher, mapper, codexOauth, grants, null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ModelConnectionService(ModelConnectionStore store, ApiKeyCipher cipher, ObjectMapper mapper,
-            CodexOAuthService codexOauth, ModelConnectionGrantService grants) {
+            CodexOAuthService codexOauth, ModelConnectionGrantService grants,
+            PlatformTransactionManager transactionManager) {
         this.store = store;
         this.cipher = cipher;
         this.mapper = mapper;
         this.codexOauth = codexOauth;
         this.grants = grants;
+        this.transactions = transactionManager == null ? null : new TransactionTemplate(transactionManager);
     }
 
     /**
@@ -78,10 +88,18 @@ public class ModelConnectionService {
     /**
      * The Codex credential of this user. An expired access token is refreshed with the rotating
      * refresh token, so a long-running session keeps working without asking the user again.
+     *
+     * <p>The refresh token rotates, so only one exchange of it can succeed. The row is read
+     * under a lock for the whole exchange, so a second request waits and then finds the
+     * credential the first one stored instead of failing on a spent token.
      */
-    @Transactional
     public Optional<CodexCredential> codexCredential(UUID userId) {
-        var connection = store.find(userId, ModelConnectionSource.CODEX)
+        if (transactions == null) return codexCredentialWithoutLock(userId);
+        return transactions.execute(status -> codexCredentialWithoutLock(userId));
+    }
+
+    private Optional<CodexCredential> codexCredentialWithoutLock(UUID userId) {
+        var connection = store.findLocked(userId, ModelConnectionSource.CODEX)
                 .filter(ModelConnection::hasCredential);
         if (connection.isEmpty()) return Optional.empty();
         var credential = decrypt(userId, connection.get(), CodexCredential.class);

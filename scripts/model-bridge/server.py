@@ -677,13 +677,16 @@ def qoder_user(messages, output_format, alive, model, token):
         raise
     try:
         deadline = time.monotonic() + 95
+        # The prompt is written once: a second write would fail, because the input stream is
+        # already closed after the first attempt.
+        first = True
         while True:
             check(deadline, alive)
             try:
-                out, error_output = proc.communicate(prompt, timeout=0.2)
+                out, error_output = proc.communicate(prompt if first else None, timeout=0.2)
                 break
             except subprocess.TimeoutExpired:
-                pass
+                first = False
         if proc.returncode:
             diagnostic = (out + error_output).lower()
             if any(marker in diagnostic for marker in ("authentication", "personal access token", "401", "403")):

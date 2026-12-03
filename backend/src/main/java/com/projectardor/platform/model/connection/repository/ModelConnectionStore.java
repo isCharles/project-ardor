@@ -2,6 +2,8 @@ package com.projectardor.platform.model.connection.repository;
 
 import java.sql.Types;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -31,6 +33,19 @@ public class ModelConnectionStore {
         return jdbc.query("""
                 SELECT * FROM user_model_connections
                 WHERE user_id = ? AND source = ?
+                """, (rs, row) -> map(rs), userId, source.name()).stream().findFirst();
+    }
+
+    /**
+     * Reads the connection and holds its row lock until the transaction ends. Two requests that
+     * would exchange the same rotating refresh token are serialized this way, so only one of them
+     * spends it.
+     */
+    public Optional<ModelConnection> findLocked(UUID userId, ModelConnectionSource source) {
+        return jdbc.query("""
+                SELECT * FROM user_model_connections
+                WHERE user_id = ? AND source = ?
+                FOR UPDATE
                 """, (rs, row) -> map(rs), userId, source.name()).stream().findFirst();
     }
 
@@ -80,11 +95,13 @@ public class ModelConnectionStore {
                 statement.setBytes(10, connection.encryptedCredential());
                 statement.setBytes(11, connection.credentialIv());
             }
-            if (connection.credentialExpiresAt() == null) statement.setNull(12, Types.TIMESTAMP);
-            else statement.setTimestamp(12, java.sql.Timestamp.from(connection.credentialExpiresAt()));
+            if (connection.credentialExpiresAt() == null) statement.setNull(12, Types.TIMESTAMP_WITH_TIMEZONE);
+            else statement.setObject(12, OffsetDateTime.ofInstant(connection.credentialExpiresAt(), ZoneOffset.UTC),
+                    Types.TIMESTAMP_WITH_TIMEZONE);
             statement.setString(13, connection.lastError());
-            if (connection.lastSyncedAt() == null) statement.setNull(14, Types.TIMESTAMP);
-            else statement.setTimestamp(14, java.sql.Timestamp.from(connection.lastSyncedAt()));
+            if (connection.lastSyncedAt() == null) statement.setNull(14, Types.TIMESTAMP_WITH_TIMEZONE);
+            else statement.setObject(14, OffsetDateTime.ofInstant(connection.lastSyncedAt(), ZoneOffset.UTC),
+                    Types.TIMESTAMP_WITH_TIMEZONE);
         });
     }
 
@@ -121,7 +138,8 @@ public class ModelConnectionStore {
         jdbc.update("DELETE FROM user_model_connections WHERE user_id = ? AND source = ?", userId, source.name());
     }
 
-    private static ModelConnection map(java.sql.ResultSet rs) throws java.sql.SQLException {
+    /** Visible for tests, which check how a persisted row is turned into a connection. */
+    static ModelConnection map(java.sql.ResultSet rs) throws java.sql.SQLException {
         String scopes = rs.getString("scopes");
         List<String> parsed = new ArrayList<>();
         if (scopes != null && !scopes.isBlank()) {
@@ -141,8 +159,17 @@ public class ModelConnectionStore {
                 parsed,
                 rs.getBytes("credential"),
                 rs.getBytes("credential_iv"),
-                rs.getObject("credential_expires_at", Instant.class),
+                instant(rs, "credential_expires_at"),
                 rs.getString("last_error"),
-                rs.getObject("last_synced_at", Instant.class));
+                instant(rs, "last_synced_at"));
+    }
+
+    /**
+     * Reads a timestamp column. The driver cannot map {@code timestamptz} to {@link Instant}
+     * directly, so the value is read through the offset type it does support.
+     */
+    private static Instant instant(java.sql.ResultSet rs, String column) throws java.sql.SQLException {
+        java.time.OffsetDateTime value = rs.getObject(column, java.time.OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
     }
 }

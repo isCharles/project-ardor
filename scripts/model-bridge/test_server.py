@@ -4,10 +4,12 @@ import hmac
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import server
@@ -275,6 +277,57 @@ class PerUserGrantTests(unittest.TestCase):
         self.assertFalse(any("qoder-auth" in argument for argument in command))
         self.assertIn("--entrypoint", command)
         self.assertIn("/opt/ardor/qoder-infer.mjs", command)
+
+    def test_the_qoder_inference_prompt_travels_on_standard_input(self):
+        """The container command ends at the script path, so the prompt cannot be an argument."""
+        script = (Path(__file__).parent / "qoder-infer.mjs").read_text(encoding="utf-8")
+        self.assertIn("process.stdin", script)
+        self.assertNotIn("process.argv[2]", script)
+
+    def test_the_qoder_prompt_is_written_once_and_not_resent(self):
+        """A second write to the same input stream fails, so the retry must not send it again."""
+        written = []
+
+        class FakeProcess:
+            returncode = 0
+
+            def __init__(self):
+                self.calls = 0
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def communicate(self, data=None, timeout=None):
+                self.calls += 1
+                if data is not None:
+                    written.append(data)
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired("qoder", timeout)
+                return ("{}", "")
+
+        process = FakeProcess()
+        env = {"ARDOR_BRIDGE_QODER_DOCKER_EXE": "docker",
+               "ARDOR_BRIDGE_QODER_DOCKER_NETWORK": "private-models",
+               "ARDOR_BRIDGE_QODER_DOCKER_PROXY": "http://egress:3128",
+               "ARDOR_BRIDGE_QODER_METADATA_IMAGE": "qoder-metadata:local"}
+        with patch.dict(os.environ, env), \
+                patch.object(server.subprocess, "run") as run, \
+                patch.object(server, "spawn", return_value=process), \
+                patch.object(server, "qoder_user_container", return_value=["docker", "run"]), \
+                patch.object(server, "decode", return_value={"result": "ok"}):
+            run.return_value.returncode = 0
+            run.return_value.stdout = "true"
+            text, model, usage = server.qoder_user(
+                [{"role": "user", "content": "hello"}], False, lambda: True, "Qwen4-Max", "qoder-token")
+        self.assertEqual(text, "ok")
+        self.assertEqual(len(written), 1, "the prompt must be written exactly once")
+        self.assertIn("hello", written[0])
 
 
 if __name__ == "__main__":

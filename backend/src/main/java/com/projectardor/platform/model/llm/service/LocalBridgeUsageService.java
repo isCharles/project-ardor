@@ -45,7 +45,10 @@ public class LocalBridgeUsageService {
                     ? configs.localBridgeEndpoint().orElseGet(() -> configs.sharedChatBridge()
                             .orElseGet(() -> configs.getRuntimeConfig(userId)))
                     : configs.sharedChatBridge().orElseGet(() -> configs.getRuntimeConfig(userId));
-            if (!configs.localBridgeChatEnabled(config, source) && grant == null) return Optional.empty();
+            // A per-user grant addresses the bridge directly; without one the deployment has to
+            // publish that source as a shared route.
+            if (!configs.isBridgeEndpoint(config) && grant == null
+                    && !configs.localBridgeChatEnabled(config, source)) return Optional.empty();
             String json = localClient.get().uri(config.baseUrl() + "/ardor/" + source + "-usage")
                     .headers(headers -> headers.setBearerAuth(grant != null ? grant : config.apiKey()))
                     .retrieve().body(String.class);
@@ -63,7 +66,9 @@ public class LocalBridgeUsageService {
 
     /** Reads the model catalog. A per-user grant returns that account's models. */
     public List<SourceModel> models(LlmConfigService.LlmRuntimeConfig config, String grant) {
-        if (!configs.isConfiguredLocalBridge(config)) return List.of();
+        // The bridge endpoint carries no model, so it is checked by address rather than by the
+        // model it would carry.
+        if (!configs.isBridgeEndpoint(config) && !configs.isConfiguredLocalBridge(config)) return List.of();
         try {
             String json = catalogClient.get().uri(config.baseUrl() + "/models")
                     .headers(headers -> headers.setBearerAuth(grant != null ? grant : config.apiKey()))
