@@ -105,6 +105,26 @@ class CodexOAuthServiceTests {
     }
 
     @Test
+    void aRegisteredClientAlwaysExchangesWithItsOwnClientId() {
+        var states = mock(ModelConnectionStateStore.class);
+        var service = service(states, "oaiapp_fixture", "https://ardor.example/api/model-connections/codex/callback");
+
+        // A callback may carry any client id; a deployment with a registered client ignores it.
+        assertThat(service.resolveClientId("oaiapp_someone_else", "oaiapp_pending"))
+                .isEqualTo("oaiapp_fixture");
+    }
+
+    @Test
+    void aSelfRegisteringClientUsesTheIdTheCallbackReturned() {
+        var states = mock(ModelConnectionStateStore.class);
+        var service = service(states, "", "http://127.0.0.1:8080/api/model-connections/codex/callback");
+
+        assertThat(service.resolveClientId("oaiapp_issued", null)).isEqualTo("oaiapp_issued");
+        assertThat(service.resolveClientId(null, "oaiapp_pending")).isEqualTo("oaiapp_pending");
+        assertThat(service.resolveClientId(null, null)).isBlank();
+    }
+
+    @Test
     void aReplayedCallbackIsRejectedBecauseTheTransactionIsConsumedOnce() {
         var states = mock(ModelConnectionStateStore.class);
         var service = service(states, "", "http://127.0.0.1:8080/api/model-connections/codex/callback");

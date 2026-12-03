@@ -82,6 +82,9 @@ public class ModelConnectionController {
             throw new IllegalArgumentException("不支持的 Qoder 区域");
         }
         QoderCredential credential = new QoderCredential(token, region);
+        if (!grants.enabled()) {
+            throw new IllegalStateException("模型桥接授权未配置，无法校验该令牌");
+        }
         var check = bridge.connectionCheck(grants.issue(principal.userId(),
                 Map.of(ModelConnectionSource.QODER, token)));
         var qoderCheck = check.get(ModelConnectionSource.QODER.id());

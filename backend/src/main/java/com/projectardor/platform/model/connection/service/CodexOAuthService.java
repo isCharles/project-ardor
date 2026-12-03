@@ -169,9 +169,9 @@ public class CodexOAuthService {
         if (sessionId != null && !sessionId.isBlank() && !pending.sessionHash().equals(sessionHash(sessionId))) {
             throw new IllegalArgumentException("回调与发起连接的会话不一致");
         }
-        String clientId = issuedClientId != null && !issuedClientId.isBlank()
-                ? issuedClientId.strip()
-                : pending.issuedClientId() != null ? pending.issuedClientId() : configuredClientId.strip();
+        // Only a self-registering client learns its client id from the callback. A deployment
+        // with a registered client always uses that one, so a callback cannot pick another.
+        String clientId = resolveClientId(issuedClientId, pending.issuedClientId());
         if (clientId == null || clientId.isBlank() || DYNAMIC_CLIENT_ID.equals(clientId)) {
             throw new IllegalArgumentException("供应商未返回可用的客户端标识，请重新授权");
         }
@@ -210,6 +210,17 @@ public class CodexOAuthService {
         } catch (RuntimeException failure) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * Picks the client id to exchange the code with. A deployment with a registered client
+     * always uses that one, so a callback cannot make Ardor exchange the code with another
+     * client. A self-registering client learns its id from the callback.
+     */
+    String resolveClientId(String issuedClientId, String pendingClientId) {
+        if (partnerClientConfigured()) return configuredClientId.strip();
+        if (issuedClientId != null && !issuedClientId.isBlank()) return issuedClientId.strip();
+        return pendingClientId != null && !pendingClientId.isBlank() ? pendingClientId : configuredClientId.strip();
     }
 
     private TokenResponse exchange(Map<String, String> form) {
