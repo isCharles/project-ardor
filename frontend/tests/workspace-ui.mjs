@@ -47,15 +47,9 @@ try {
   let failRename = true;
   let renameCalls = 0;
   let previewScenario = true;
-  const descriptionRequests = [];
-  let descriptionQuotaExhausted = false;
+  let descriptionRequests = 0;
   let holdModels = true;
   let releaseModels;
-  const modelDescriptions = {
-    "deepseek-v4-flash": { en: "Fast, high-value everyday model", zh: "高性价比日常模型" },
-    "claude-opus-5-5": { en: "Flagship reasoning and coding", zh: "旗舰推理与编程模型" },
-    "long-context-research": { en: "Long-context research model", zh: "长上下文调研模型" },
-  };
   const modelSettings = {};
   let modelSettingsWrites = 0;
   const catalogModelSeeds = () => [
@@ -63,6 +57,11 @@ try {
     { id: "FALLBACK:claude-opus-5-5", label: "claude-opus-5-5", provider: "ANTHROPIC_COMPATIBLE", available: true, nativeControl: true, settingsKey: "settings-claude" },
     { id: "FALLBACK:long-context-research", label: "long-context-research", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: true, settingsKey: "settings-long" },
     { id: "FALLBACK:deepseek-relay-alias", label: "deepseek-relay-alias", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: true, settingsKey: "settings-primary" },
+    { id: "LOCAL:workbuddy/cn/hy4flash-free", label: "HY4 Flash Free", source: "workbuddy", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0 },
+    { id: "LOCAL:codex/gpt-6.2-sol", label: "GPT-6.2 Sol", source: "codex", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, tokenRate: { input: 50, cachedInput: 2.5, output: 250 } },
+    { id: "LOCAL:qoder/Qwen4-Max", label: "Qwen4-Max", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.4 },
+    { id: "LOCAL:qoder/auto", label: "Auto", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.3 },
+    { id: "LOCAL:qoder/fast", label: "Fast", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.6 },
   ];
   const catalogModels = () => catalogModelSeeds().map((model) => ({
     ...model, visible: true, thinkingEffort: "AUTO", contextWindowTokens: null, ...(modelSettings[model.settingsKey] ?? {}),
@@ -75,13 +74,14 @@ try {
     let body = {};
     if (path === "/api/auth/me") body = { id: userId, email: "fixture@ardor.invalid", admin };
     else if (path === "/api/agent/models/description") {
-      const request = route.request().postDataJSON();
-      descriptionRequests.push(request);
-      if (descriptionQuotaExhausted) {
-        return route.fulfill({ status: 429, json: { code: "QUOTA_EXCEEDED", message: "Synthetic summary quota reached", retryable: false } });
-      }
-      const localized = modelDescriptions[request.model] ?? { en: "Synthetic summary", zh: "合成简述" };
-      body = { description: request.locale === "zh" ? localized.zh : localized.en };
+      descriptionRequests++;
+      return route.fulfill({ status: 500, json: {} });
+    }
+    else if (path === "/api/agent/models/source-usage") {
+      body = {
+        codex: { windows: [{ remainingPercent: 88, windowMinutes: 300, resetsAt: 1_800_000_000 }] },
+        qoder: { creditBuckets: [{ kind: "plan", remaining: 320, total: 500 }] },
+      };
     }
     else if (path === "/api/agent/models") {
       if (holdModels) await new Promise((resolve) => { releaseModels = resolve; });
@@ -331,27 +331,32 @@ try {
   await page.getByRole("button", { name: "Add attachments" }).click();
   await page.keyboard.press("Escape");
   assert.equal(await page.getByRole("region", { name: "Attachments", exact: true }).count(), 0);
-  assert.equal(descriptionRequests.length, 0, "Model research must wait until the user opens the model picker");
+  assert.equal(descriptionRequests, 0, "Chat must not request model descriptions on load");
   await page.getByRole("button", { name: "Model and thinking depth", exact: true }).click();
   const depth = page.getByRole("dialog", { name: "Model and thinking depth options" });
   assert.equal(await page.locator('[data-reasoning-depth]').getAttribute("data-reasoning-depth"), "AUTO", "Provider default remains the default");
   await depth.getByText("DeepSeek V4 Flash", { exact: true }).waitFor();
   await page.screenshot({ path: ".next/model-picker.png" });
-  await depth.getByText("Fast, high-value everyday model", { exact: true }).waitFor();
-  await depth.getByText("Flagship reasoning and coding", { exact: true }).waitFor();
-  await depth.getByText("Long-context research model", { exact: true }).waitFor();
-  assert.equal(await depth.getByText("Fast, high-value everyday model", { exact: true }).getAttribute("title"), "Fast, high-value everyday model",
-    "The truncated summary must expose its full text on hover");
   assert.equal(await depth.getByText("Primary", { exact: true }).count(), 0);
-  assert.equal(await depth.getByText("Relay", { exact: true }).count(), 0);
+  assert.equal(await depth.getByRole("region", { name: "Relay", exact: true }).count(), 1);
+  const workbuddyModels = depth.getByRole("region", { name: "WorkBuddy", exact: true });
+  const codexModels = depth.getByRole("region", { name: "Codex", exact: true });
+  const qoderModels = depth.getByRole("region", { name: "Qoder", exact: true });
+  await workbuddyModels.getByText("0.00×", { exact: true }).waitFor();
+  await codexModels.getByText("50 / 2.5 / 250", { exact: true }).waitFor();
+  await codexModels.getByText("5h 88% left", { exact: true }).waitFor();
+  await qoderModels.getByText("Plan 320 / 500", { exact: true }).waitFor();
+  assert.equal(await depth.getByText("Text chat", { exact: true }).count(), 0);
+  assert.equal(await qoderModels.locator('[style*="route-auto.svg"]').count(), 1);
+  assert.equal(await qoderModels.locator('[style*="route-fast.svg"]').count(), 1);
+  assert.equal(await codexModels.locator('[style*="lobe-openai.svg"]').evaluate((mark) =>
+    getComputedStyle(mark.parentElement).backgroundColor), "rgb(255, 255, 255)");
+  await qoderModels.getByRole("button", { name: /Qwen.*4.*Max/i }).click();
+  assert.equal(await page.locator("[data-model-choice]").getAttribute("data-model-choice"), "LOCAL:qoder/Qwen4-Max");
   await page.evaluate(() => { localStorage.setItem("ardor:locale", "zh-CN"); window.dispatchEvent(new Event("ardor:locale-change")); });
   const chineseDepth = page.getByRole("dialog", { name: "模型与思考深度选项" });
-  await chineseDepth.getByText("高性价比日常模型", { exact: true }).waitFor();
-  await chineseDepth.getByText("旗舰推理与编程模型", { exact: true }).waitFor();
-  await chineseDepth.getByText("长上下文调研模型", { exact: true }).waitFor();
-  assert.ok(descriptionRequests.slice(-3).every((request) => request.locale === "zh"), "Application language must drive model research");
+  await chineseDepth.getByRole("region", { name: "中转站", exact: true }).waitFor();
   await page.evaluate(() => { localStorage.setItem("ardor:locale", "en"); window.dispatchEvent(new Event("ardor:locale-change")); });
-  await depth.getByText("Fast, high-value everyday model", { exact: true }).waitFor();
   await depth.getByRole("button", { name: /^Claude Opus 5\.5/ }).click();
   assert.equal(await page.locator('[data-model-choice]').getAttribute("data-model-choice"), "FALLBACK:claude-opus-5-5", "Friendly names must not change selection keys");
   await depth.getByRole("button", { name: /^DeepSeek V4 Flash/ }).click();
@@ -367,7 +372,7 @@ try {
     "Thinking depth must no longer occupy an inline picker row");
   await depth.getByRole("button", { name: "Manage models", exact: true }).click();
   const manage = page.getByRole("dialog", { name: "Manage models" });
-  assert.equal(await manage.locator("[data-model-setting]").count(), 3,
+  assert.equal(await manage.locator("[data-model-setting]").count(), 8,
     "Catalog entries resolving to one configuration must collapse into one settings row");
   await manage.getByTitle(/Shared by 2 entries/).waitFor();
   await page.screenshot({ path: ".next/model-settings-dialog.png" });
@@ -415,25 +420,9 @@ try {
   assert.equal(modelSettingsWrites, 2);
   assert.equal(await page.locator('[data-reasoning-depth]').getAttribute("data-reasoning-depth"), "STANDARD");
   await page.screenshot({ path: ".next/model-settings.png" });
-  descriptionQuotaExhausted = true;
-  const descriptionQuotaStart = descriptionRequests.length;
   await page.getByRole("button", { name: "Model and thinking depth", exact: true }).click();
-  await page.evaluate(() => { localStorage.setItem("ardor:locale", "zh-CN"); window.dispatchEvent(new Event("ardor:locale-change")); });
-  for (let attempt = 0; attempt < 60 && descriptionRequests.length === descriptionQuotaStart; attempt += 1) {
-    await page.waitForTimeout(50);
-  }
-  await page.waitForTimeout(500);
-  const descriptionQuotaCalls = descriptionRequests.length - descriptionQuotaStart;
-  assert.ok(descriptionQuotaCalls >= 1 && descriptionQuotaCalls <= 2,
-    `A quota denial must stop the remaining automatic model research, got ${descriptionQuotaCalls}`);
-  assert.equal(await chineseDepth.getByText("正在调研").count(), 0, "Pending summaries must not render placeholder text");
-  assert.equal(await chineseDepth.getByText("暂无简述").count(), 0, "Failed summaries must not render placeholder text");
-  await page.evaluate(() => { localStorage.setItem("ardor:locale", "en"); window.dispatchEvent(new Event("ardor:locale-change")); });
-  await page.waitForTimeout(500);
-  assert.equal(descriptionRequests.length - descriptionQuotaStart, descriptionQuotaCalls,
-    "A stopped description budget must not resume automatically in the same page session");
-  assert.equal(await depth.getByText("Researching model", { exact: true }).count(), 0);
-  assert.equal(await depth.getByText("No model summary", { exact: true }).count(), 0);
+  await depth.getByText("DeepSeek V4 Flash", { exact: true }).waitFor();
+  assert.equal(descriptionRequests, 0, "Opening and reopening the picker must not request generated model descriptions");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Chat actions", exact: true }).click();
   await page.getByRole("button", { name: "Rename", exact: true }).click();

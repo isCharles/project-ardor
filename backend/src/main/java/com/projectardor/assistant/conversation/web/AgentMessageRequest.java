@@ -19,7 +19,7 @@ public record AgentMessageRequest(
         List<AgentContextReferenceRequest> contextReferences,
         UUID requestId,
         ReasoningDepth reasoningDepth,
-        @Size(max = 24, message = "模型选项无效")
+        @Size(max = 160, message = "模型选项无效")
         String modelChoice,
         @Size(max = 4, message = "一次最多附带 4 张图片")
         List<UUID> imageIds,

@@ -22,7 +22,8 @@ class AgentModelCatalogControllerTests {
     private final ArdorPrincipal principal = new ArdorPrincipal(user, "fixture@ardor.invalid", "unused", true, UserRole.USER);
     private final AgentModelCatalogService catalog = mock(AgentModelCatalogService.class);
     private final AgentModelDescriptionService descriptions = mock(AgentModelDescriptionService.class);
-    private final AgentModelCatalogController controller = new AgentModelCatalogController(catalog, descriptions);
+    private final AgentModelCatalogController controller = new AgentModelCatalogController(catalog, descriptions,
+            mock(com.projectardor.platform.model.llm.service.LocalBridgeUsageService.class));
 
     @Test
     void describesAnAvailableModelFromTheUsersCatalog() {

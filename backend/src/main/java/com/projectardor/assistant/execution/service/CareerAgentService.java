@@ -298,7 +298,10 @@ public class CareerAgentService {
                 throw new IllegalStateException("Agent 正在处理上一条消息，请稍后再发送");
             }
             acquired = true;
-            var runtimeConfig = modelCatalog.resolve(userId, modelChoice).config();
+            var runtimeConfig = hiddenUserMessage && llmConfigService.sharedChatBridge().isPresent()
+                    ? llmConfigService.getRuntimeConfig(userId)
+                    : modelCatalog.resolve(userId, modelChoice).config();
+            boolean textOnly = LlmConfigService.isLocalBridge(runtimeConfig);
             if (!imageIds.isEmpty()) AgentImageModelPolicy.requireSupport(runtimeConfig);
             List<Content> userContents = imageIds.isEmpty() ? List.of(TextContent.from(agentInput))
                     : images.contents(userId, agentInput, imageIds);
@@ -333,12 +336,14 @@ public class CareerAgentService {
             java.util.List<dev.langchain4j.model.chat.listener.ChatModelListener> listeners =
                     traceListener == null ? java.util.List.of() : java.util.List.of(traceListener);
 
-            CareerAssistant assistant = AiServices.builder(CareerAssistant.class)
+            var assistantBuilder = AiServices.builder(CareerAssistant.class)
                     .chatModel(modelFactory.create(userId, runtimeConfig, depth, listeners,
                             runtimeContextObserver(null, null, tracer, runtimeConfig.model()),
                             contextCallListeners(tracer, runtimeConfig.model())))
-                    .systemMessage(systemMessage)
-                    .chatMemory(memory)
+                    .systemMessage(systemMessageForRoute(systemMessage, textOnly))
+                    .chatMemory(memory);
+            if (!textOnly) {
+                assistantBuilder
                     // A synchronous retry keeps the logical request but is a new tool-call attempt.
                     // Reusing requestId as the run ID would make regenerated arguments create a second slot.
                     .tools(ApprovedAgentTools.wrap(bound, userId, null, toolApprovals, message, permissionGrants,
@@ -346,9 +351,9 @@ public class CareerAgentService {
                     .maxToolCallingRoundTrips(8)
                     .maxSequentialToolsInvocations(12)
                     .toolExecutionErrorHandler(new AgentToolFailureHandler())
-                    .toolArgumentsErrorHandler(new AgentToolArgumentsErrorHandler())
-                    .build();
-            String answer = assistant.chat(userContents);
+                    .toolArgumentsErrorHandler(new AgentToolArgumentsErrorHandler());
+            }
+            String answer = assistantBuilder.build().chat(userContents);
             if (answer == null || answer.isBlank()) {
                 throw new LlmCallException("AGENT_EMPTY_RESPONSE", "Agent 没有返回可用内容", true, null);
             }
@@ -462,6 +467,7 @@ public class CareerAgentService {
             }
             acquired = true;
             var runtimeConfig = modelCatalog.resolve(userId, modelChoice).config();
+            boolean textOnly = LlmConfigService.isLocalBridge(runtimeConfig);
             if (!imageIds.isEmpty()) AgentImageModelPolicy.requireSupport(runtimeConfig);
             List<Content> userContents = imageIds.isEmpty() ? List.of(TextContent.from(agentInput))
                     : images.contents(userId, agentInput, imageIds);
@@ -604,20 +610,22 @@ public class CareerAgentService {
             }
             // A plan is only meaningful for a persisted run: its steps are the resume guard, and the
             // trace is where the verification of each step is recorded.
-            PlanningAgentTools planning = requestId == null ? null
+            PlanningAgentTools planning = requestId == null || textOnly ? null
                     : new PlanningAgentTools(userId, requestId, conversation.getId(), planner, planStore, tracer);
             planningRef.set(planning);
-            StreamingCareerAssistant assistant = AiServices.builder(StreamingCareerAssistant.class)
+            var assistantBuilder = AiServices.builder(StreamingCareerAssistant.class)
                     .streamingChatModel(modelFactory.createStreaming(userId, runtimeConfig, depth, lease, listeners,
                             runtimeContextObserver(contextObserver, latestContext, tracer, runtimeConfig.model()),
                             contextCallListeners(tracer, runtimeConfig.model())))
-                    .systemMessage(systemMessage).chatMemory(memory)
-                    .tools(ApprovedAgentTools.wrap(bound, userId, requestId, toolApprovals, lease, toolTimings,
+                    .systemMessage(systemMessageForRoute(systemMessage, textOnly)).chatMemory(memory);
+            if (!textOnly) {
+                assistantBuilder.tools(ApprovedAgentTools.wrap(bound, userId, requestId, toolApprovals, lease, toolTimings,
                             sink::waitingForApproval, message, permissionGrants, executionAudit,
                             conversation.getId(), false, tracer, planning, modelFactory.toolResultCeilingChars()))
                     .maxToolCallingRoundTrips(8).maxSequentialToolsInvocations(12)
                     .toolExecutionErrorHandler(new AgentToolFailureHandler())
-                    .toolArgumentsErrorHandler(new AgentToolArgumentsErrorHandler()).build();
+                    .toolArgumentsErrorHandler(new AgentToolArgumentsErrorHandler());
+            }
             if (finished.get()) {
                 if (planning != null) planning.finish("CANCELLED");
                 if (tracer != null) tracer.fail("AGENT_RUN_CANCELLED");
@@ -627,7 +635,7 @@ public class CareerAgentService {
                 return;
             }
             sink.send(AgentStreamEvent.status("等待模型输出", elapsedMs(startedAt)));
-            TokenStream stream = assistant.chat(userContents)
+            TokenStream stream = assistantBuilder.build().chat(userContents)
                     .onIntermediateResponse(response -> {
                         if (finished.get() || lease.stopped()) return;
                         String text = response == null || response.aiMessage() == null ? "" : response.aiMessage().text();
@@ -807,6 +815,11 @@ public class CareerAgentService {
         usageTokens.record(userId, com.projectardor.platform.usage.UsageFeature.AGENT_CHAT, requestId,
                 (int) Math.min(Integer.MAX_VALUE, tracer.inputTokens()),
                 (int) Math.min(Integer.MAX_VALUE, tracer.outputTokens()), model == null ? tracer.model() : model);
+    }
+
+    private static String systemMessageForRoute(String systemMessage, boolean textOnly) {
+        if (!textOnly) return systemMessage;
+        return systemMessage + "\n\n当前模型没有业务工具。直接用文本回答，不能执行或声称执行了业务操作。";
     }
 
     private AgentContextBuilder.Prepared buildContext(UUID userId, UUID conversationId, String message, String currentInput,

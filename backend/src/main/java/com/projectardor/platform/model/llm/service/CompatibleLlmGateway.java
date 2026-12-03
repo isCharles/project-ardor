@@ -142,7 +142,7 @@ public class CompatibleLlmGateway implements LlmGateway {
             Consumer<String> onDelta,
             BooleanSupplier stopRequested) {
         JsonStreamProtocol protocol = streamProtocols.get(config.provider());
-        if (protocol == null) {
+        if (protocol == null || LlmConfigService.isLocalBridge(config)) {
             LlmResult result = completeJsonCore(userId, config, systemPrompt, userPrompt);
             if (!stopRequested.getAsBoolean()) onDelta.accept(result.content());
             return result;

@@ -2,6 +2,7 @@ package com.projectardor.platform.model.llm.service;
 
 import java.util.UUID;
 import java.util.Locale;
+import java.util.Optional;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,6 +18,19 @@ import com.projectardor.admin.service.SystemApiConfigService;
 
 @Service
 public class LlmConfigService {
+
+    private static final String LOCAL_SELECTOR = "https://ardor-local.invalid/v1";
+    private static final java.util.Set<String> LOCAL_MODELS =
+            java.util.Set.of("workbuddy", "codex", "qoder");
+
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-url:}")
+    private String localBridgeUrl = "";
+
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-chat-models:workbuddy}")
+    private java.util.Set<String> localBridgeChatModels = java.util.Set.of("workbuddy");
+
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-shared-token:}")
+    private String sharedChatToken = "";
 
     private final LlmProviderConfigRepository repository;
     private final ApiKeyCipher cipher;
@@ -59,7 +73,7 @@ public class LlmConfigService {
                 config.getApiKeyIv());
         return new LlmRuntimeConfig(
                 config.getProvider(),
-                normalizeBaseUrl(config.getBaseUrl()),
+                runtimeBaseUrl(config.getProvider(), config.getBaseUrl(), config.getModel()),
                 config.getModel(),
                 apiKey);
     }
@@ -70,6 +84,9 @@ public class LlmConfigService {
         if (!apiKey.isBlank()) return apiKey;
         var existing = repository.findByUserId(userId);
         if (existing.isPresent()) {
+            if (LOCAL_SELECTOR.equals(existing.get().getBaseUrl())) {
+                throw new IllegalArgumentException("Enter a credential for this discovery endpoint");
+            }
             return cipher.decrypt(userId, existing.get().getEncryptedApiKey(), existing.get().getApiKeyIv());
         }
         return systemConfigService.primaryLlm().map(LlmRuntimeConfig::apiKey)
@@ -79,6 +96,11 @@ public class LlmConfigService {
     @Transactional(readOnly = true)
     public LlmRuntimeConfig runtimeConfigForTest(UUID userId, LlmConfigUpdateRequest request) {
         String apiKey = request.apiKey() == null ? "" : request.apiKey().strip();
+        boolean local = LOCAL_SELECTOR.equals(request.baseUrl().strip());
+        if (apiKey.isBlank() && (local || repository.findByUserId(userId)
+                .filter(c -> LOCAL_SELECTOR.equals(c.getBaseUrl())).isPresent())) {
+            throw new IllegalArgumentException("Enter the credential for this model route");
+        }
         if (apiKey.isBlank()) {
             var existing = repository.findByUserId(userId);
             if (existing.isPresent()) {
@@ -89,14 +111,23 @@ public class LlmConfigService {
             }
         }
         return new LlmRuntimeConfig(
-                request.provider(), normalizeBaseUrl(request.baseUrl()), request.model().strip(), apiKey);
+                request.provider(), runtimeBaseUrl(request.provider(), request.baseUrl(), request.model().strip()),
+                request.model().strip(), apiKey);
     }
 
     @Transactional
     public LlmConfigResponse upsert(UUID userId, LlmConfigUpdateRequest request) {
-        String baseUrl = normalizeBaseUrl(request.baseUrl());
         String model = request.model().strip();
+        String baseUrl = LOCAL_SELECTOR.equals(request.baseUrl().strip())
+                ? LOCAL_SELECTOR : normalizeBaseUrl(request.baseUrl());
+        if (LOCAL_SELECTOR.equals(baseUrl)) {
+            runtimeBaseUrl(request.provider(), baseUrl, model);
+        }
         var existing = repository.findByUserId(userId);
+        if ((request.apiKey() == null || request.apiKey().isBlank()) && existing.isPresent()
+                && LOCAL_SELECTOR.equals(baseUrl) != LOCAL_SELECTOR.equals(existing.get().getBaseUrl())) {
+            throw new IllegalArgumentException("Enter the credential for this model route");
+        }
         LlmProviderConfig config = existing.orElseGet(() -> LlmProviderConfig.create(userId));
 
         if (request.apiKey() != null && !request.apiKey().isBlank()) {
@@ -117,6 +148,58 @@ public class LlmConfigService {
     @Transactional
     public void delete(UUID userId) {
         repository.deleteByUserId(userId);
+    }
+
+    public Optional<LlmRuntimeConfig> sharedChatBridge() {
+        if (sharedChatToken.isBlank() || !localBridgeChatModels.contains("workbuddy")) return Optional.empty();
+        String model = "workbuddy/cn/hy4flash-free";
+        return Optional.of(new LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                runtimeBaseUrl(LlmProvider.OPENAI_COMPATIBLE, LOCAL_SELECTOR, model), model, sharedChatToken));
+    }
+
+    public boolean isConfiguredLocalBridge(LlmRuntimeConfig config) {
+        return isLocalBridge(config) && config.baseUrl().equals(localBridgeUrl);
+    }
+
+    public boolean localBridgeChatEnabled(LlmRuntimeConfig config, String model) {
+        return isConfiguredLocalBridge(config)
+                && localModelSource(model) != null && localBridgeChatModels.contains(localModelSource(model));
+    }
+
+    private String runtimeBaseUrl(LlmProvider provider, String raw, String model) {
+        if (raw == null || !LOCAL_SELECTOR.equals(raw.strip())) return normalizeBaseUrl(raw);
+        if (provider != LlmProvider.OPENAI_COMPATIBLE || localModelSource(model) == null || localBridgeUrl.isBlank()) {
+            throw new IllegalArgumentException("Local model route is unavailable");
+        }
+        var uri = java.net.URI.create(localBridgeUrl);
+        if (!"http".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() < 1
+                || !java.util.Set.of("127.0.0.1", "host.docker.internal").contains(uri.getHost())
+                || !"/v1".equals(uri.getRawPath()) || uri.getRawUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            throw new IllegalStateException("Invalid deployment model bridge URL");
+        }
+        return localBridgeUrl;
+    }
+
+    public static boolean isLocalBridge(LlmRuntimeConfig config) {
+        if (config.provider() != LlmProvider.OPENAI_COMPATIBLE || localModelSource(config.model()) == null) return false;
+        String host = java.net.URI.create(config.baseUrl()).getHost();
+        return "127.0.0.1".equals(host) || "host.docker.internal".equals(host);
+    }
+
+    public static String localModelSource(String model) {
+        if (model == null) return null;
+        if (LOCAL_MODELS.contains(model)) return model;
+        int separator = model.indexOf('/');
+        if (separator < 1) return null;
+        String route = model.substring(0, separator);
+        String modelId = model.substring(separator + 1);
+        if (!LOCAL_MODELS.contains(route)) return null;
+        if (route.equals("workbuddy")) {
+            if (!modelId.startsWith("cn/")) return null;
+            modelId = modelId.substring(3);
+        }
+        return modelId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") ? route : null;
     }
 
     private String normalizeBaseUrl(String rawBaseUrl) {
