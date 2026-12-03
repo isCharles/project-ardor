@@ -60,6 +60,8 @@ try {
     { id: "LOCAL:workbuddy/cn/hy4flash-free", label: "HY4 Flash Free", source: "workbuddy", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0 },
     { id: "LOCAL:codex/gpt-6.2-sol", label: "GPT-6.2 Sol", source: "codex", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, tokenRate: { input: 50, cachedInput: 2.5, output: 250 } },
     { id: "LOCAL:qoder/Qwen4-Max", label: "Qwen4-Max", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.4 },
+    { id: "LOCAL:qoder/auto", label: "Auto", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.3 },
+    { id: "LOCAL:qoder/fast", label: "Fast", source: "qoder", provider: "OPENAI_COMPATIBLE", available: true, nativeControl: false, textOnly: true, creditMultiplier: 0.6 },
   ];
   const catalogModels = () => catalogModelSeeds().map((model) => ({
     ...model, visible: true, thinkingEffort: "AUTO", contextWindowTokens: null, ...(modelSettings[model.settingsKey] ?? {}),
@@ -344,6 +346,11 @@ try {
   await codexModels.getByText("50 / 2.5 / 250", { exact: true }).waitFor();
   await codexModels.getByText("5h 88% left", { exact: true }).waitFor();
   await qoderModels.getByText("Plan 320 / 500", { exact: true }).waitFor();
+  assert.equal(await depth.getByText("Text chat", { exact: true }).count(), 0);
+  assert.equal(await qoderModels.locator('[style*="route-auto.svg"]').count(), 1);
+  assert.equal(await qoderModels.locator('[style*="route-fast.svg"]').count(), 1);
+  assert.equal(await codexModels.locator('[style*="lobe-openai.svg"]').evaluate((mark) =>
+    getComputedStyle(mark.parentElement).backgroundColor), "rgb(255, 255, 255)");
   await qoderModels.getByRole("button", { name: /Qwen.*4.*Max/i }).click();
   assert.equal(await page.locator("[data-model-choice]").getAttribute("data-model-choice"), "LOCAL:qoder/Qwen4-Max");
   await page.evaluate(() => { localStorage.setItem("ardor:locale", "zh-CN"); window.dispatchEvent(new Event("ardor:locale-change")); });
@@ -365,7 +372,7 @@ try {
     "Thinking depth must no longer occupy an inline picker row");
   await depth.getByRole("button", { name: "Manage models", exact: true }).click();
   const manage = page.getByRole("dialog", { name: "Manage models" });
-  assert.equal(await manage.locator("[data-model-setting]").count(), 6,
+  assert.equal(await manage.locator("[data-model-setting]").count(), 8,
     "Catalog entries resolving to one configuration must collapse into one settings row");
   await manage.getByTitle(/Shared by 2 entries/).waitFor();
   await page.screenshot({ path: ".next/model-settings-dialog.png" });

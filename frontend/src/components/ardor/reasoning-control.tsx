@@ -112,7 +112,8 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
                   {label} {left}{capacity ? ` / ${capacity}` : ""}
                 </span>;
               })}
-            </span> : hasLocalUsage(source) ? <span>{t("Quota unavailable", "额度未知")}</span> : null}
+            </span> : hasLocalUsage(source) ? <span>{t("Quota unavailable", "额度未知")}</span>
+              : source === "relay" ? <span>{t("Pay per use", "按量计费")}</span> : null}
           </div>
           <div className="space-y-1">
             {items.map((item) => <button
@@ -126,9 +127,7 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
               <ModelIcon label={item.label} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-xs font-medium text-stone-800" title={item.label}>{modelDisplayName(item.label)}</span>
-                {!item.available ? <span className="block truncate text-[10px] text-stone-400">{t("Not configured", "未配置")}</span>
-                  : item.textOnly ? <span className="block truncate text-[10px] text-stone-400">{t("Text chat", "文本对话")}</span>
-                  : null}
+                {!item.available && <span className="block truncate text-[10px] text-stone-400">{t("Not configured", "未配置")}</span>}
               </span>
               {hasLocalUsage(source) && <span className="shrink-0 text-[10px] tabular-nums text-stone-500">
                 {typeof item.creditMultiplier === "number"

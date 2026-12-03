@@ -1,6 +1,8 @@
 import { Cpu } from "lucide-react";
 
 const iconRules: Array<[RegExp, string, string]> = [
+  [/^(?:auto|智能路由)(?:\s*[(（].*)?$/i, "route-auto.svg", "#ffffff"],
+  [/^(?:fast|快速)(?:\s*[(（].*)?$/i, "route-fast.svg", "#ffffff"],
   [/workbuddy/i, "workbuddy-color.svg", "#e4f7f0"],
   [/\bcodex\b/i, "codex-color.svg", "#eef0ff"],
   [/\bqoder\b/i, "qoder-color.svg", "#eee9fb"],
@@ -14,7 +16,7 @@ const iconRules: Array<[RegExp, string, string]> = [
   [/wenxin|ernie/i, "wenxin-color.svg", "#e9f1ff"],
   [/xiaomi|mimo/i, "xiaomimimo.svg", "#f2eff2"],
   [/baichuan/i, "baichuan-color.svg", "#edf4ff"],
-  [/(?:^|[/:\s-])(?:gpt|chatgpt|o[134])(?:[/:\s-]|$)|openai/i, "lobe-openai.svg", "#e7f6ec"],
+  [/(?:^|[/:\s-])(?:gpt|chatgpt|o[134])(?:[/:\s-]|$)|openai/i, "lobe-openai.svg", "#ffffff"],
   [/claude|anthropic|opus|sonnet|haiku/i, "color-claude.svg", "#fdf0e8"],
   [/deepseek/i, "color-deepseek.svg", "#e8f1ff"],
   [/gemini|google|palm/i, "color-gemini.svg", "#eef0ff"],
