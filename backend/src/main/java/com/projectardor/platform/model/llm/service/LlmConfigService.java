@@ -32,6 +32,9 @@ public class LlmConfigService {
     @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-shared-token:}")
     private String sharedChatToken = "";
 
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-grant-key:}")
+    private String localBridgeGrantKey = "";
+
     private final LlmProviderConfigRepository repository;
     private final ApiKeyCipher cipher;
     private final ExternalBaseUrlPolicy externalBaseUrlPolicy;
@@ -155,6 +158,20 @@ public class LlmConfigService {
         String model = "workbuddy/cn/hy4flash-free";
         return Optional.of(new LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
                 runtimeBaseUrl(LlmProvider.OPENAI_COMPATIBLE, LOCAL_SELECTOR, model), model, sharedChatToken));
+    }
+
+    /**
+     * The model bridge of this deployment. It is separate from the shared chat route because a
+     * user connection needs the bridge even when no shared chat model is published.
+     */
+    public Optional<LlmRuntimeConfig> localBridgeEndpoint() {
+        if (localBridgeUrl.isBlank()) return Optional.empty();
+        return Optional.of(new LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE, localBridgeUrl, "", sharedChatToken));
+    }
+
+    /** True when the deployment signed per-user bridge grants, which user connections need. */
+    public boolean localBridgeGrantsEnabled() {
+        return localBridgeGrantKey != null && !localBridgeGrantKey.isBlank();
     }
 
     public boolean isConfiguredLocalBridge(LlmRuntimeConfig config) {

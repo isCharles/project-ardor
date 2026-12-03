@@ -52,6 +52,10 @@ public class SecurityConfig {
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers("/actuator/health", "/api/health", "/api/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+                        // The provider redirects the browser here after the user approved a
+                        // connection. The one-time state identifies the user, so the endpoint does
+                        // not rely on the browser still holding a session cookie.
+                        .requestMatchers(HttpMethod.GET, "/api/model-connections/codex/callback").permitAll()
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
                         .anyRequest().authenticated())
                 .formLogin(form -> form.disable())

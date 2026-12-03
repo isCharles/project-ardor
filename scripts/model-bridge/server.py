@@ -1,4 +1,6 @@
 """Loopback OpenAI-compatible adapter for deployment-configured Ardor routes."""
+import base64
+import hashlib
 import hmac
 import http.client
 import json
@@ -8,6 +10,7 @@ import re
 import select
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -22,6 +25,17 @@ MODELS = ("workbuddy", "codex", "qoder")
 FREE_MODEL = "hy4flash-free"
 WORKBUDDY_MODEL_ID = "cn/" + FREE_MODEL
 LIMIT = 512 * 1024
+# A per-user conversation is answered by one streamed response, so the body is larger than a
+# normal chat completion.
+STREAM_LIMIT = 4 * 1024 * 1024
+OPENAI_HOST = "api.openai.com"
+OPENAI_BASE = "/v1"
+# Quota headers the provider may return on a ChatGPT plan response. The window names follow the
+# provider's own primary/secondary naming, so a missing header simply means unknown.
+CODEX_QUOTA_HEADERS = {
+    "primary": ("x-codex-primary-used-percent", "x-codex-primary-window-minutes", "x-codex-primary-reset-at"),
+    "secondary": ("x-codex-secondary-used-percent", "x-codex-secondary-window-minutes", "x-codex-secondary-reset-at"),
+}
 
 
 class Failure(Exception):
@@ -101,6 +115,223 @@ def usage(raw, input_key, output_key):
     if any(type(n) is not int or n < 0 for n in (a, b)) or a + b == 0:
         return None
     return {"prompt_tokens": a, "completion_tokens": b, "total_tokens": a + b}
+
+
+def grant_key():
+    return os.environ.get("ARDOR_BRIDGE_GRANT_KEY", "")
+
+
+def base64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def base64url_decode(raw):
+    try:
+        return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    except (ValueError, TypeError):
+        return None
+
+
+def grant_payload(token):
+    """Verifies a per-user grant and returns its payload, or None when it is not valid.
+
+    The grant is signed with a key the backend and this bridge share. It names the user and the
+    provider credentials that user may use, so one user can never borrow another user's quota.
+    """
+    key = grant_key()
+    if not key or not token or "." not in token:
+        return None
+    body, _, signature = token.partition(".")
+    expected = hmac.new(key.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    provided = base64url_decode(signature)
+    if provided is None or not hmac.compare_digest(expected, provided):
+        return None
+    raw = base64url_decode(body)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        if int(payload.get("x", 0)) <= int(time.time()):
+            return None
+    except (TypeError, ValueError):
+        return None
+    credentials = payload.get("c")
+    if not isinstance(credentials, dict) or not credentials:
+        return None
+    return payload
+
+
+def grant_credential(payload, source):
+    if not isinstance(payload, dict):
+        return ""
+    credentials = payload.get("c")
+    if not isinstance(credentials, dict):
+        return ""
+    value = credentials.get(source)
+    return value if isinstance(value, str) else ""
+
+
+def https_request(method, path, token, body=None, accept="application/json", timeout=90):
+    """Talks to the provider over TLS. The token is the user's own provider credential."""
+    context = ssl.create_default_context()
+    connection = http.client.HTTPSConnection(OPENAI_HOST, 443, timeout=timeout, context=context)
+    headers = {"Authorization": "Bearer " + token, "Accept": accept}
+    payload = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        payload = json.dumps(body)
+    try:
+        connection.request(method, path, payload, headers)
+        return connection.getresponse()
+    except (OSError, http.client.HTTPException):
+        connection.close()
+        raise Failure("provider_network_failed", 503)
+
+
+def read_limited(response, limit=LIMIT):
+    raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise Failure("provider_response_too_large", 502)
+    return raw
+
+
+def codex_quota_from_headers(headers):
+    """Builds quota windows from whatever the provider reported on the response."""
+    windows = []
+    for slot, (used_header, minutes_header, reset_header) in CODEX_QUOTA_HEADERS.items():
+        used = headers.get(used_header)
+        minutes = headers.get(minutes_header)
+        if used is None or minutes is None:
+            continue
+        try:
+            used_percent = float(used)
+            window_minutes = int(minutes)
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= used_percent <= 100 or window_minutes < 1:
+            continue
+        resets = headers.get(reset_header)
+        windows.append({"remainingPercent": round(100 - used_percent, 2), "windowMinutes": window_minutes,
+                        "resetsAt": _epoch_seconds(resets)})
+    return windows
+
+
+def _epoch_seconds(value):
+    if not value:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number > 1_000_000_000_000:
+        number = number / 1000
+    return int(number)
+
+
+def codex_user(messages, output_format, alive, model, token, quota=None):
+    """Calls the provider's Responses API with the user's own ChatGPT plan credential.
+
+    The provider requires a streamed response and forbids storing it, so the events are read
+    until the terminal event arrives.
+    """
+    body = {
+        "model": model,
+        "instructions": messages[0]["content"] if messages else "",
+        "input": [{"role": message["role"], "content": message["content"]} for message in messages[1:]],
+        "store": False,
+        "stream": True,
+    }
+    if not body["input"]:
+        body["input"] = [{"role": "user", "content": body["instructions"]}]
+        body["instructions"] = ""
+    deadline = time.monotonic() + 95
+    response = https_request("POST", OPENAI_BASE + "/responses", token, body, "text/event-stream")
+    try:
+        if response.status in (401, 403):
+            raise Failure("codex_auth_required", 503)
+        if response.status == 429:
+            raise Failure("codex_quota_exhausted", 429)
+        if response.status != 200:
+            raise Failure("codex_upstream_failed", 503 if response.status >= 500 else 502)
+        if quota is not None:
+            windows = codex_quota_from_headers(response.headers)
+            if windows:
+                quota["windows"] = windows
+                quota["observedAt"] = int(time.time())
+        parts = []
+        tokens = None
+        completed = False
+        while True:
+            check(deadline, alive)
+            line = response.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").strip()
+            if not text.startswith("data:"):
+                continue
+            data = text[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                parts.append(event.get("delta") or "")
+            elif kind == "response.completed":
+                completed = True
+                usage_block = (event.get("response") or {}).get("usage") or {}
+                tokens = usage(usage_block, "input_tokens", "output_tokens")
+            elif kind in ("response.failed", "response.incomplete"):
+                error = (event.get("response") or {}).get("error") or {}
+                code = error.get("code") or kind
+                if code == "subscription_sharing_usage_limit_exceeded":
+                    raise Failure("codex_quota_exhausted", 429)
+                if code == "subscription_sharing_usage_unavailable":
+                    raise Failure("codex_quota_unavailable", 503)
+                raise Failure("codex_upstream_failed", 502)
+        if not completed:
+            raise Failure("codex_incomplete_response", 502)
+        text = "".join(parts).strip()
+        if not text:
+            raise Failure("empty_response")
+        return text, model, tokens
+    finally:
+        response.close()
+
+
+def codex_user_catalog(alive, token):
+    """Reads the model catalog that this user's account may use."""
+    response = https_request("GET", OPENAI_BASE + "/models", token, timeout=20)
+    try:
+        if response.status in (401, 403):
+            raise Failure("codex_auth_required", 503)
+        if response.status != 200:
+            raise Failure("codex_catalog_unavailable", 503)
+        body = decode(read_limited(response))
+    finally:
+        response.close()
+    items = body.get("models")
+    if not isinstance(items, list):
+        items = body.get("data")
+    if not isinstance(items, list):
+        raise Failure("invalid_codex_catalog")
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug") or item.get("id")
+        if not isinstance(slug, str) or not MODEL_SUFFIX.fullmatch(slug):
+            continue
+        if item.get("visibility") not in (None, "list"):
+            continue
+        yield {"id": "codex/" + slug, "name": item.get("display_name") or slug, "source": "codex",
+               "available": True}
 
 
 def private_env():
@@ -392,6 +623,130 @@ def qoder(messages, output_format, alive, model=None):
                         raise Failure("qoder_container_cleanup_failed") from exc
 
 
+def qoder_user_container(docker, name, token, script=None):
+    """Runs the Qoder CLI for one user with that user's personal access token.
+
+    The token is passed through the container environment, which the official SDK reads before
+    it starts the CLI. No shared login volume is mounted, so the container cannot reach the
+    deployment account.
+    """
+    network = setting("QODER_DOCKER_NETWORK")
+    if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", item) for item in (network,)):
+        raise Failure("invalid_qoder_container_settings", 503)
+    proxy = urlsplit(setting("QODER_DOCKER_PROXY"))
+    if (proxy.scheme != "http" or not proxy.hostname or not proxy.port or proxy.username is not None
+            or proxy.path or proxy.query or proxy.fragment):
+        raise Failure("invalid_qoder_container_settings", 503)
+    try:
+        result = subprocess.run([docker, "network", "inspect", "--format", "{{.Internal}}", network],
+                                env=private_env(), timeout=5, capture_output=True, text=True, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure("qoder_network_unverified", 503) from exc
+    if result.returncode or result.stdout.strip() != "true":
+        raise Failure("qoder_network_unverified", 503)
+    image = os.environ.get("ARDOR_BRIDGE_QODER_METADATA_IMAGE")
+    if not image:
+        raise Failure("qoder_user_image_missing", 503)
+    command = [docker, "run", "--rm", "-i", "--pull", "never", "--name", name,
+               "--network", network,
+               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+               "--user", "10001:10001", "--pids-limit", "64", "--workdir", "/workspace",
+               "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m",
+               "--env", "HOME=/tmp",
+               "--env", "QODERCN_PERSONAL_ACCESS_TOKEN=" + token,
+               "--env", "HTTPS_PROXY=" + setting("QODER_DOCKER_PROXY"),
+               "--env", "HTTP_PROXY=" + setting("QODER_DOCKER_PROXY")]
+    if script:
+        command += ["--entrypoint", "node", image, script]
+    else:
+        command += [image]
+    return command
+
+
+def qoder_user(messages, output_format, alive, model, token):
+    """Runs one inference for one user through the official Qoder agent SDK."""
+    docker = setting("QODER_DOCKER_EXE")
+    name = "ardor-qoder-user-" + uuid.uuid4().hex
+    command = qoder_user_container(docker, name, token, "/opt/ardor/qoder-infer.mjs")
+    prompt = instructions(messages, output_format)
+    environment = private_env()
+    environment["ARDOR_QODER_MODEL"] = model
+    try:
+        proc = spawn(command, "/tmp", environment, capture_stderr=True)
+    except Failure:
+        raise
+    try:
+        deadline = time.monotonic() + 95
+        while True:
+            check(deadline, alive)
+            try:
+                out, error_output = proc.communicate(prompt, timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.returncode:
+            diagnostic = (out + error_output).lower()
+            if any(marker in diagnostic for marker in ("authentication", "personal access token", "401", "403")):
+                raise Failure("qoder_auth_required", 503)
+            if any(marker in diagnostic for marker in ("credit", "quota", "rate limit", "429")):
+                raise Failure("qoder_quota_exhausted", 429)
+            raise Failure("qoder_cli_failed")
+        data = decode(out)
+        text = data.get("result")
+        if not isinstance(text, str) or not text.strip():
+            raise Failure("empty_response")
+        return text, model, usage(data.get("usage"), "input_tokens", "output_tokens")
+    finally:
+        stop(proc)
+        try:
+            subprocess.run([docker, "rm", "-f", name], env=private_env(), timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Failure("qoder_container_cleanup_failed") from exc
+
+
+def qoder_user_metadata(alive, token):
+    """Reads the models, multipliers and credit buckets of one user's Qoder account."""
+    docker = setting("QODER_DOCKER_EXE")
+    name = "ardor-qoder-user-meta-" + uuid.uuid4().hex
+    command = qoder_user_container(docker, name, token)
+    try:
+        proc = spawn(command, "/tmp", private_env(), capture_stderr=True)
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                check(deadline, alive)
+                try:
+                    out, error_output = proc.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.returncode:
+                diagnostic = (out + error_output).lower()
+                if any(marker in diagnostic for marker in ("authentication", "personal access token", "401", "403")):
+                    raise Failure("qoder_auth_required", 503)
+                raise Failure("qoder_catalog_unavailable", 503)
+            return decode(out)
+        finally:
+            stop(proc)
+    finally:
+        try:
+            subprocess.run([docker, "rm", "-f", name], env=private_env(), timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def qoder_user_catalog(alive, token):
+    metadata = qoder_user_metadata(alive, token)
+    details = metadata.get("models") or []
+    for option in details:
+        model = option.get("id")
+        if isinstance(model, str) and MODEL_SUFFIX.fullmatch(model):
+            yield qoder_option(model, option.get("name") or model,
+                               option.get("available") is True, credit_multiplier(option.get("creditMultiplier")))
+
+
 MODEL_SUFFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
@@ -535,11 +890,44 @@ def qoder_catalog(alive):
 CATALOG_LOADERS = {"workbuddy": workbuddy_catalog, "codex": codex_catalog, "qoder": qoder_catalog}
 CATALOG_CACHE = {}
 CATALOG_LOCK = threading.Lock()
+# Per-user observations. The quota windows are what the provider reported on that user's last
+# call, and the metadata is the model and credit snapshot read with that user's credential.
+USER_QUOTA = {}
+USER_QUOTA_LOCK = threading.Lock()
+USER_METADATA = {}
+USER_METADATA_LOCK = threading.Lock()
 
 
-def local_catalog(alive):
+def user_quota(user_id):
+    """The quota observed on this user's last provider call."""
+    if not user_id:
+        return {}
+    with USER_QUOTA_LOCK:
+        return USER_QUOTA.setdefault(user_id, {})
+
+
+def user_metadata(user_id, loader):
+    """The metadata snapshot of one user, refreshed at most once a minute."""
+    if not user_id:
+        return {}
+    with USER_METADATA_LOCK:
+        snapshot = USER_METADATA.get(user_id)
+        if snapshot and time.monotonic() - snapshot[0] < 60:
+            return snapshot[1]
+    data = loader()
+    with USER_METADATA_LOCK:
+        USER_METADATA[user_id] = (time.monotonic(), data)
+    return data
+
+
+def local_catalog(alive, identity=None):
     models = {}
+    credentials = (identity or {}).get("credentials") or {}
     for route, loader in CATALOG_LOADERS.items():
+        # A per-user credential replaces the deployment route for that source, so the operator's
+        # own account never shows up in another user's catalog.
+        if route in ("codex", "qoder") and credentials.get(route):
+            continue
         with CATALOG_LOCK:
             snapshot = CATALOG_CACHE.get(route)
         if snapshot and time.monotonic() - snapshot[0] < 60:
@@ -558,6 +946,20 @@ def local_catalog(alive):
                     CATALOG_CACHE[route] = (time.monotonic(), options)
         for option in options:
             models[option["id"]] = option
+    if credentials.get("codex"):
+        try:
+            for option in codex_user_catalog(alive, credentials["codex"]):
+                models[option["id"]] = option
+        except Failure as exc:
+            if exc.status == 499:
+                raise
+    if credentials.get("qoder"):
+        try:
+            for option in qoder_user_catalog(alive, credentials["qoder"]):
+                models[option["id"]] = option
+        except Failure as exc:
+            if exc.status == 499:
+                raise
     return {"object": "list", "data": list(models.values())}
 
 
@@ -579,7 +981,7 @@ def text_message(message):
     return {"role": message["role"], "content": content}
 
 
-def complete(body, alive):
+def complete(body, alive, identity=None):
     choice = body.get("model")
     if not isinstance(choice, str):
         raise Failure("unknown_model", 404)
@@ -599,8 +1001,17 @@ def complete(body, alive):
     if not isinstance(fmt, dict) or fmt.get("type") not in (None, "text", "json_object"):
         raise Failure("response_format_not_supported", 400)
     structured = fmt.get("type") == "json_object"
-    args = (messages, structured, alive)
-    text, model, tokens = ADAPTERS[route](*args, selected_model) if separator else ADAPTERS[route](*args)
+    credentials = (identity or {}).get("credentials") or {}
+    if route == "codex" and credentials.get("codex"):
+        token = credentials["codex"]
+        quota = user_quota((identity or {}).get("user"))
+        text, model, tokens = codex_user(messages, structured, alive, selected_model, token, quota)
+    elif route == "qoder" and credentials.get("qoder"):
+        token = credentials["qoder"]
+        text, model, tokens = qoder_user(messages, structured, alive, selected_model, token)
+    else:
+        args = (messages, structured, alive)
+        text, model, tokens = ADAPTERS[route](*args, selected_model) if separator else ADAPTERS[route](*args)
     if not isinstance(text, str) or not text.strip():
         raise Failure("empty_response")
     if structured:
@@ -637,6 +1048,25 @@ class Handler(BaseHTTPRequestHandler):
     def alive(self):
         readable, _, _ = select.select([self.connection], [], [], 0)
         return not readable or bool(self.connection.recv(1, socket.MSG_PEEK))
+
+    def identify(self):
+        """Resolves the caller.
+
+        The deployment token keeps the deployment's own routes. A per-user grant names one user
+        and the provider credentials that user may use, so a grant can never reach another
+        account's quota.
+        """
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return None
+        token = header[len("Bearer "):]
+        if hmac.compare_digest(token, self.server.token):
+            return {"user": None, "credentials": {}}
+        payload = grant_payload(token)
+        if payload is None:
+            return None
+        credentials = payload.get("c")
+        return {"user": payload.get("u"), "credentials": credentials if isinstance(credentials, dict) else {}}
 
     def send_json(self, status, data):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -682,11 +1112,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length)
 
     def do_GET(self):
-        if self.path not in ("/v1/ardor/codex-usage", "/v1/ardor/qoder-usage", "/v1/models"):
+        if self.path not in ("/v1/ardor/codex-usage", "/v1/ardor/qoder-usage", "/v1/models",
+                              "/v1/ardor/connection-check"):
             self.send_json(404, {"error": {"code": "not_found"}})
             return
-        supplied = self.headers.get("Authorization", "").encode()
-        if not hmac.compare_digest(supplied, ("Bearer " + self.server.token).encode()):
+        identity = self.identify()
+        if identity is None:
             self.send_json(401, {"error": {"code": "unauthorized"}})
             return
         if not self.server.capacity.acquire(blocking=False):
@@ -694,13 +1125,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if self.path == "/v1/models":
-                data = local_catalog(self.alive)
+                data = local_catalog(self.alive, identity)
+            elif self.path == "/v1/ardor/connection-check":
+                data = self.connection_check(identity)
             elif self.path == "/v1/ardor/qoder-usage":
-                result = qoder_metadata(self.alive)
-                data = {"source": "qoder", "windows": [], "creditBuckets": result.get("creditBuckets") or [],
-                        "observedAt": result["observedAt"]}
+                data = self.qoder_usage(identity)
             else:
-                data = codex_source_usage(self.alive)
+                data = self.codex_usage(identity)
             self.send_json(200, data)
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -710,14 +1141,52 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.capacity.release()
 
+    def connection_check(self, identity):
+        """Reports whether each granted credential can reach its provider."""
+        credentials = identity.get("credentials") or {}
+        sources = {}
+        if credentials.get("codex"):
+            try:
+                models = sum(1 for _ in codex_user_catalog(self.alive, credentials["codex"]))
+                sources["codex"] = {"ok": True, "models": models}
+            except Failure as exc:
+                sources["codex"] = {"ok": False, "reason": exc.code}
+        if credentials.get("qoder"):
+            try:
+                metadata = qoder_user_metadata(self.alive, credentials["qoder"])
+                sources["qoder"] = {"ok": True, "models": len(metadata.get("models") or [])}
+            except Failure as exc:
+                sources["qoder"] = {"ok": False, "reason": exc.code}
+        return {"sources": sources}
+
+    def codex_usage(self, identity):
+        credentials = identity.get("credentials") or {}
+        if credentials.get("codex"):
+            quota = user_quota(identity.get("user"))
+            return {"source": "codex", "windows": quota.get("windows") or [],
+                    "observedAt": quota.get("observedAt", int(time.time()))}
+        return codex_source_usage(self.alive)
+
+    def qoder_usage(self, identity):
+        credentials = identity.get("credentials") or {}
+        if credentials.get("qoder"):
+            token = credentials["qoder"]
+            result = user_metadata(identity.get("user"),
+                                   lambda: qoder_user_metadata(self.alive, token))
+            return {"source": "qoder", "windows": [], "creditBuckets": result.get("creditBuckets") or [],
+                    "observedAt": result.get("observedAt", int(time.time()))}
+        result = qoder_metadata(self.alive)
+        return {"source": "qoder", "windows": [], "creditBuckets": result.get("creditBuckets") or [],
+                "observedAt": result["observedAt"]}
+
     def do_POST(self):
         route = "unresolved"
         try:
             self.connection.settimeout(10)
             if self.path != "/v1/chat/completions":
                 raise Failure("not_found", 404)
-            supplied = self.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(supplied, ("Bearer " + self.server.token).encode()):
+            identity = self.identify()
+            if identity is None:
                 raise Failure("unauthorized", 401)
             raw = self.read_body()
             try:
@@ -730,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.capacity.acquire(blocking=False):
                 raise Failure("bridge_busy", 429)
             try:
-                result = complete(body, self.alive)
+                result = complete(body, self.alive, identity)
             finally:
                 self.server.capacity.release()
             if body.get("stream") is True:
@@ -757,6 +1226,9 @@ def main():
     token = setting("TOKEN")
     if len(token) < 24:
         raise SystemExit("Use a dedicated bridge token of at least 24 characters")
+    grant = grant_key()
+    if grant and len(grant) < 24:
+        raise SystemExit("Use a dedicated bridge grant key of at least 24 characters")
     address = "127.0.0.1"
     port = int(os.environ.get("ARDOR_BRIDGE_PORT", "18767"))
     with ThreadingHTTPServer((address, port), Handler) as server:

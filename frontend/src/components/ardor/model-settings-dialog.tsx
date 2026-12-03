@@ -5,14 +5,16 @@ import { useMemo, useState } from "react";
 import { AppDialog } from "@/components/ui/app-dialog";
 import { useLocale } from "@/lib/locale";
 import type { ModelOption } from "@/components/ardor/reasoning-control";
+import { ModelConnectionsPanel } from "./model-connections-panel";
 import { MODEL_GRID, ModelSettingsRow, toDraft, windowError, windowTokens, type Depth, type Draft, type ModelSettingsUpdate } from "./model-settings-row";
 
 export type { ModelSettingsUpdate } from "./model-settings-row";
 
-export function ModelSettingsDialog({ models, onClose, onSave }: {
+export function ModelSettingsDialog({ models, onClose, onSave, onCatalogChanged }: {
   models: ModelOption[];
   onClose: () => void;
   onSave: (updates: ModelSettingsUpdate[]) => Promise<void>;
+  onCatalogChanged?: () => void;
 }) {
   const { t } = useLocale();
   const groups = useMemo(() => {
@@ -84,6 +86,7 @@ export function ModelSettingsDialog({ models, onClose, onSave }: {
       </button>)}
     </div>}>
     <div className="min-h-0 flex-1 overflow-auto px-6">
+      <ModelConnectionsPanel onChanged={onCatalogChanged} />
       <div className="min-w-[820px]">
         <div className={`${MODEL_GRID} sticky top-0 z-10 border-b border-stone-200 bg-white py-3 text-xs font-medium text-stone-400`}>
           <span>{t("Model", "模型")}</span>

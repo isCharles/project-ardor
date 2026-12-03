@@ -59,3 +59,16 @@ Qoder 可通过官方 SDK 读取已授权账户的模型倍率与积分桶。用
 WorkBuddy 的免费出站凭据只用于 HY4 Flash Free。付费模型需要单独的 ARDOR_BRIDGE_WORKBUDDY_PAID_KEY 和 ARDOR_BRIDGE_WORKBUDDY_ALLOW_PAID=true。只有显式选择付费模型时才会使用付费凭据。默认免费模型失败时会直接返回错误。
 
 扩展候选使用合成聊天验收了 Codex GPT-6.2 Sol 和 Qoder Auto。Codex 的用量和剩余额度有实际提供方数据，Qoder 此次聊天未报告 Token 用量。逐模型目录已从当前登录环境读取，非默认模型仍需按实际路由验收。
+
+## 用户自有连接
+
+桥接除了部署自有的路由，还接受后端签发的**按用户授权**（grant）。授权是 `base64url(payload).base64url(HMAC-SHA256)`，载荷写明用户 id、过期时间与该用户可用的供应商凭据。桥接用 `ARDOR_BRIDGE_GRANT_KEY` 校验签名，只接受签名匹配、未过期且带凭据的授权。部署令牌与按用户授权是两套凭据：部署令牌只能使用部署自有路由，按用户授权只能使用载荷中列出的来源。
+
+按用户授权下的行为：
+
+- Codex 走供应商公开 Responses API（`https://api.openai.com/v1`），用该用户自己的 ChatGPT 订阅令牌，请求强制 `store=false` 且 `stream=true`，成功以 `response.completed` 收尾。超额映射为 `codex_quota_exhausted`，额度不可用映射为 `codex_quota_unavailable`。响应若带 `x-codex-*` 额度头则换算成剩余窗口，否则该来源显示额度未知。
+- 模型目录按该用户的授权读取：Codex 取 `GET https://api.openai.com/v1/models` 中 `visibility=list` 的条目，Qoder 取该用户 PAT 可见的模型与倍率。
+- Qoder 每次请求新建独立非 root 容器，用该用户的 PAT 作为 `QODERCN_PERSONAL_ACCESS_TOKEN` 传入，不挂载共享登录卷，容器内一次性授权载荷用完即删。
+- 桥接不落盘任何用户凭据，也不在日志里打印授权内容；日志只记录路由与状态。
+
+配置：后端 `APP_MODEL_LOCAL_BRIDGE_GRANT_KEY` 与桥接 `ARDOR_BRIDGE_GRANT_KEY` 必须一致，至少 24 字符。用户接入的官方方式与部署模式适用性见 [用户自有模型接入](MODEL_CONNECTIONS.md)。

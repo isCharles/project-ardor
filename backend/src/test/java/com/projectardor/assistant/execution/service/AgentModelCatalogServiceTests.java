@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -16,6 +17,12 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
+import com.projectardor.platform.model.connection.domain.ModelConnection;
+import com.projectardor.platform.model.connection.domain.ModelConnectionSource;
+import com.projectardor.platform.model.connection.domain.ModelConnectionStatus;
+import com.projectardor.platform.model.connection.service.CodexCredential;
+import com.projectardor.platform.model.connection.service.ModelConnectionGrantService;
+import com.projectardor.platform.model.connection.service.ModelConnectionService;
 import com.projectardor.platform.model.integrations.domain.AuxiliaryServiceType;
 import com.projectardor.platform.model.integrations.service.AuxiliaryApiConfigService;
 import com.projectardor.platform.model.llm.domain.LlmProvider;
@@ -51,7 +58,9 @@ class AgentModelCatalogServiceTests {
         when(llm.sharedChatBridge()).thenReturn(Optional.of(shared));
         when(llm.getRuntimeConfig(user)).thenReturn(configured);
         when(llm.localBridgeChatEnabled(any(), anyString())).thenReturn(true);
-        when(bridge.models(shared)).thenReturn(List.of(
+        when(llm.localBridgeEndpoint()).thenReturn(Optional.of(shared));
+        when(bridge.models(org.mockito.ArgumentMatchers.eq(shared), org.mockito.ArgumentMatchers.isNull()))
+                .thenReturn(List.of(
                 new SourceModel(shared.model(), "HY4 Flash Free", "workbuddy", true, 0.0, false),
                 new SourceModel("workbuddy/cn/hy4std", "HY4 Standard", "workbuddy", false, 0.79, false),
                 new SourceModel("codex/gpt-6.2-sol", "GPT-6.2 Sol", "codex", true, null, true),
@@ -401,6 +410,74 @@ class AgentModelCatalogServiceTests {
         assertThat(relay.visible()).isFalse();
         assertThat(relay.thinkingEffort()).isEqualTo("QUICK");
         assertThat(relay.contextWindowTokens()).isEqualTo(200_000L);
+    }
+
+    @Test
+    void twoAccountsNeverSeeEachOthersConnectionsOrSpendTheirQuota() {
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        var llm = mock(LlmConfigService.class);
+        var auxiliary = mock(AuxiliaryApiConfigService.class);
+        var discovery = mock(LlmModelDiscoveryService.class);
+        var bridge = mock(LocalBridgeUsageService.class);
+        var connections = mock(ModelConnectionService.class);
+        var shared = new LlmConfigService.LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                "http://127.0.0.1:18767/v1", "workbuddy/cn/hy4flash-free", "bridge-token");
+        when(llm.sharedChatBridge()).thenReturn(Optional.of(shared));
+        when(llm.localBridgeEndpoint()).thenReturn(Optional.of(shared));
+        when(llm.localBridgeChatEnabled(any(), anyString())).thenReturn(true);
+        when(auxiliary.runtimeConfig(any(), any())).thenReturn(Optional.empty());
+
+        when(connections.connection(eq(first), eq(ModelConnectionSource.CODEX))).thenReturn(Optional.of(
+                connection(first, "account-one")));
+        when(connections.connection(eq(second), eq(ModelConnectionSource.CODEX))).thenReturn(Optional.of(
+                connection(second, "account-two")));
+        when(connections.connection(any(), eq(ModelConnectionSource.QODER))).thenReturn(Optional.empty());
+        when(connections.codexCredential(eq(first))).thenReturn(Optional.of(
+                new CodexCredential("first-token", null, null, "Bearer", null, List.of(), "client",
+                        "host", "account-one", "one@example.com")));
+        when(connections.codexCredential(eq(second))).thenReturn(Optional.of(
+                new CodexCredential("second-token", null, null, "Bearer", null, List.of(), "client",
+                        "host", "account-two", "two@example.com")));
+
+        var grants = new ModelConnectionGrantService(new tools.jackson.databind.ObjectMapper());
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "grantKey",
+                "grant-key-that-is-long-enough-1234");
+        var catalog = new AgentModelCatalogService(llm, auxiliary, discovery, null, bridge, connections, grants);
+
+        // The bridge reports the catalog of whichever account the grant names.
+        when(bridge.models(eq(shared), any())).thenAnswer(invocation -> {
+            String grant = invocation.getArgument(1);
+            String owner = grants.userFor(grant);
+            String model = first.toString().equals(owner) ? "gpt-6.2-sol" : "gpt-6.1-sol";
+            return List.of(new SourceModel("codex/" + model, model, "codex", true, null, true));
+        });
+
+        var firstOptions = catalog.options(first);
+        var secondOptions = catalog.options(second);
+        assertThat(firstOptions).extracting(AgentModelCatalogService.Option::id)
+                .contains("LOCAL:codex/gpt-6.2-sol").doesNotContain("LOCAL:codex/gpt-6.1-sol");
+        assertThat(secondOptions).extracting(AgentModelCatalogService.Option::id)
+                .contains("LOCAL:codex/gpt-6.1-sol").doesNotContain("LOCAL:codex/gpt-6.2-sol");
+
+        // A model that is not in this user's own catalog cannot be selected.
+        assertThatThrownBy(() -> catalog.resolve(first, "LOCAL:codex/gpt-6.1-sol"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(catalog.resolve(first, "LOCAL:codex/gpt-6.2-sol").config().model())
+                .isEqualTo("codex/gpt-6.2-sol");
+
+        // The request of one account carries that account's own credential.
+        String firstGrant = grants.issue(first, Map.of(ModelConnectionSource.CODEX, "first-token"));
+        String secondGrant = grants.issue(second, Map.of(ModelConnectionSource.CODEX, "second-token"));
+        assertThat(grants.credentialFor(firstGrant, ModelConnectionSource.CODEX)).isEqualTo("first-token");
+        assertThat(grants.credentialFor(secondGrant, ModelConnectionSource.CODEX)).isEqualTo("second-token");
+        assertThat(grants.userFor(firstGrant)).isNotEqualTo(grants.userFor(secondGrant));
+    }
+
+    private ModelConnection connection(UUID user, String account) {
+        return new ModelConnection(user, ModelConnectionSource.CODEX, ModelConnectionStatus.ACTIVE,
+                account, account, "client", "host", "GLOBAL", List.of("chatgpt.tokens.use.direct"),
+                new byte[] {1}, new byte[] {2}, null, null, null);
     }
 
     @Test

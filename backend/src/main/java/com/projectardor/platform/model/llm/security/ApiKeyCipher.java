@@ -56,6 +56,27 @@ public class ApiKeyCipher {
         }
     }
 
+    /**
+     * A stable identifier for this deployment. Providers use it to tell installations apart, so
+     * it must not change between restarts and must not be guessable from the outside. It is
+     * derived from the deployment key rather than stored, so it survives a restore of the
+     * database onto the same installation.
+     */
+    public String stableHostId() {
+        try {
+            var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(encryptionKey.getEncoded(), "HmacSHA256"));
+            byte[] digest = mac.doFinal("ardor-deployment-host-id".getBytes(StandardCharsets.UTF_8));
+            StringBuilder builder = new StringBuilder("urn:uuid:");
+            for (int index = 0; index < 16; index++) {
+                builder.append(String.format("%02x", digest[index]));
+            }
+            return builder.toString();
+        } catch (GeneralSecurityException exception) {
+            throw new IllegalStateException("无法派生部署标识", exception);
+        }
+    }
+
     public String decrypt(UUID userId, byte[] ciphertext, byte[] iv) {
         try {
             Cipher cipher = newCipher(Cipher.DECRYPT_MODE, userId, iv);
