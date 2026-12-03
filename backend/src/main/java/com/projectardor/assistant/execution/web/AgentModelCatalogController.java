@@ -31,6 +31,7 @@ public class AgentModelCatalogController {
         this(catalog, descriptions, localUsage, null);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
     public AgentModelCatalogController(AgentModelCatalogService catalog, AgentModelDescriptionService descriptions,
             LocalBridgeUsageService localUsage, ModelConnectionService connections) {
         this.catalog = catalog;
