@@ -38,3 +38,5 @@ Ardor 的面试纪要、确认后的复盘和简历分析复用 CompatibleLlmGat
 候选聊天验收：在现有合成账户的聊天输入框选择 WorkBuddy HY4 Flash Free，收到并读回合成回复。Codex、Qoder 在菜单中标为未配置。使用非默认前端端口时，将前端的精确来源加入 ARDOR_API_ALLOWED_ORIGINS，例如 http://127.0.0.1:13092。
 
 Codex 候选预检：专用目录尚未登录，真实适配器返回 codex_login_required。独立启动 app-server 并创建无推理的临时线程，返回 gpt-6.2-sol、readOnly、networkAccess=false，退出后子进程已清理。
+
+共享网关恢复验证：Sera 和 Ardor 使用各自启用的受管 Key。恢复后 Ardor 扩展候选桥接实测仍返回 workbuddy/hy4flash-free。两条路由共用现有国内 WorkBuddy 出口，未启用自动付费回退。旧的停用条目不参与配置。
