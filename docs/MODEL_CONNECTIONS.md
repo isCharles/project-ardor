@@ -112,6 +112,14 @@ Qoder **没有**面向第三方应用的 OAuth 授权流程。官方给出的机
 - 两个隔离测试账号的目录、模型选择与额度凭据互不可见；手工构造请求无法借用他人额度。
 - 桥接侧的授权签名校验、过期与篡改拒绝、按来源分发凭据、Codex 走 Responses API 且强制 `store:false`/`stream:true`、超额错误映射、Qoder 容器不挂载共享登录态。
 
+已上线部署实测（`a8865392`，公网 <https://app.ischarlesyang.com>）：
+
+- 迁移 `V99` 已应用到生产库，`user_model_connections` 表就位。
+- 桥接已升级到带授权校验的版本，坏令牌被拒（`unauthorized`），令牌未落库。
+- `GET /api/model-connections` 返回该用户自己的连接状态；`POST /api/model-connections/codex/start` 返回真实的 OpenAI 授权地址（含 PKCE 参数）。
+- 「管理模型」对话框内的「连接 Codex / 连接 Qoder」在生产界面可见。
+- 桥接由计划任务守护，进程被杀后 10 秒内自动拉起；已实测恢复。
+
 尚未完成（需要真实凭据与供应商授权，无法在本仓库内合成）：
 
 - 用真实 ChatGPT 账号跑完「连接 → 列出具体模型 → 手动选模并完成一条合成请求 → 查看额度 → 断开」。

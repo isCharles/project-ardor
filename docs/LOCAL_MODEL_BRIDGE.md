@@ -72,3 +72,15 @@ WorkBuddy 的免费出站凭据只用于 HY4 Flash Free。付费模型需要单�
 - 桥接不落盘任何用户凭据，也不在日志里打印授权内容；日志只记录路由与状态。
 
 配置：后端 `APP_MODEL_LOCAL_BRIDGE_GRANT_KEY` 与桥接 `ARDOR_BRIDGE_GRANT_KEY` 必须一致，至少 24 字符。用户接入的官方方式与部署模式适用性见 [用户自有模型接入](MODEL_CONNECTIONS.md)。
+
+### 生产桥接的部署与守护
+
+生产桥接跑在宿主机上（端口 18769），由计划任务 **Ardor Production Model Bridge** 守护，脚本在 `data/production-model-bridge/`（该目录不入库）：
+
+- `Provision-ProductionBridge.ps1`：把供应商账号里的免费 WorkBuddy 路由、付费路由、以及桥接令牌与授权签名密钥写入 DPAPI 保护的文件。密钥只在本机 Windows 账户下可读。
+- `Start-ProductionBridge.ps1 [-Stop]`：启动或停止桥接。桥接从上述文件读取设置，因此计划任务里不含任何明文密钥。
+- `supervisor.py`：反复拉起桥接，桥接崩溃后 10 秒内恢复；桥接被杀已实测可自动恢复。
+
+发布顺序：先升级桥接，再升级后端与前端，最后把 `APP_MODEL_LOCAL_BRIDGE_GRANT_KEY` 同时下发到两侧。后端镜像的前端代理地址 `ARDOR_BACKEND_URL` 是**构建参数**，构建前端镜像时必须带上 `http://backend:8080`，否则代理会指向容器内的 `127.0.0.1:8080`，公网接口随之 500。
+
+回滚：用发布前的数据库备份 `backups/db-pre-deploy-*.dump` 与旧镜像标签；`data/production-model-bridge/compose.rollback.yml` 是对应的回滚编排。
