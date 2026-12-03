@@ -44,3 +44,18 @@ Codex 候选预检：专用目录尚未登录，真实适配器返回 codex_logi
 Codex 登录后复测：独立候选端口 13093（前端）、18093（后端）与 18768（本机桥接）。真实合成聊天返回 codex/gpt-6.2-sol，运行已持久化为 COMPLETED，桥接有实际 token 用量。账户额度探针确认能读取两个时间窗口的使用百分比和重置时间。
 
 模型菜单按实际来源分组。Codex 分组显示来自 account/rateLimits/read 的剩余额度百分比，悬停查看重置时间。WorkBuddy 免费路由显示实测 0 积分。其他接入来源的余额与逐模型费率仍无验证过的数据接口。新增 13 个本地 SVG 及上游许可。
+
+
+## 聊天目录与共享部署
+
+聊天选择器按来源列出具体模型，通过完整模型 ID 选择模型。此前保存的简短路由别名仍可供已有调用使用。菜单打开时只读取额度，不再请求生成模型描述。
+
+WorkBuddy 费率读取 mix2api 模型目录的 credits 倍率。当前网关版本只确认管理面板能读取余额，Ardor 的专用模型 Key 查询 /v1/balance-summary 返回 404。Codex 显示各时间窗的剩余百分比，并按 [标准速度积分费率](https://learn.chatgpt.com/docs/pricing#token-rates) 展示每百万输入、缓存输入和输出 Token 的费率。未返回的值显示未知。
+
+Qoder 可通过官方 SDK 读取已授权账户的模型倍率与积分桶。用 docker build -f scripts/model-bridge/Dockerfile.qoder-metadata -t ardor-qoder-metadata:local scripts/model-bridge 构建辅助镜像，再设 ARDOR_BRIDGE_QODER_METADATA_IMAGE=ardor-qoder-metadata:local。此探针复用 Qoder 候选的独立授权卷、内部网络和仅获准访问官方服务的代理。它不发送提示词、不发起推理。兼容模式使用 CLI 查询模型目录，费率或积分桶缺失时保持未知。
+
+候选后端可通过 APP_MODEL_LOCAL_BRIDGE_SHARED_TOKEN 启用普通账户共享的聊天目录。将令牌作为部署环境变量配置，同时将 APP_MODEL_LOCAL_BRIDGE_CHAT_MODELS 设为允许开放的来源。启用后主聊天默认使用 WorkBuddy HY4 Flash Free，原主模型仍可手动选择，定时自动化和后台业务继续使用原模型配置。共享部署使用服务商许可多人使用的凭据。
+
+WorkBuddy 的免费出站凭据只用于 HY4 Flash Free。付费模型需要单独的 ARDOR_BRIDGE_WORKBUDDY_PAID_KEY 和 ARDOR_BRIDGE_WORKBUDDY_ALLOW_PAID=true。只有显式选择付费模型时才会使用付费凭据。默认免费模型失败时会直接返回错误。
+
+扩展候选使用合成聊天验收了 Codex GPT-6.2 Sol 和 Qoder Auto。Codex 的用量和剩余额度有实际提供方数据，Qoder 此次聊天未报告 Token 用量。逐模型目录已从当前登录环境读取，非默认模型仍需按实际路由验收。

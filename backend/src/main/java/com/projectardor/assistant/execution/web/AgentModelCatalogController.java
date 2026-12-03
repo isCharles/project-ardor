@@ -38,7 +38,11 @@ public class AgentModelCatalogController {
 
     @GetMapping("/source-usage")
     public Map<String, LocalBridgeUsageService.SourceUsage> sourceUsage(@AuthenticationPrincipal ArdorPrincipal principal) {
-        return localUsage.codexUsage(principal.userId()).map(usage -> Map.of("codex", usage)).orElseGet(Map::of);
+        var usage = new java.util.LinkedHashMap<String, LocalBridgeUsageService.SourceUsage>();
+        for (String source : List.of("codex", "qoder")) {
+            localUsage.usage(principal.userId(), source).ifPresent(result -> usage.put(source, result));
+        }
+        return usage;
     }
 
     @PostMapping("/description")

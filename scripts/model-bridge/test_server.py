@@ -56,6 +56,25 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(usage["usage"], tokens)
         self.assertEqual(events[-1], "data: [DONE]")
 
+    def test_qualified_model_is_forwarded_without_changing_case(self):
+        def respond(_messages, _format, _alive, model):
+            self.assertEqual(model, "Qwen3.8-Flash")
+            return "answer", model, None
+
+        with patch.dict(server.ADAPTERS, qoder=respond):
+            result = server.complete(self.body | {"model": "qoder/Qwen3.8-Flash"}, lambda: True)
+        self.assertEqual(result["model"], "qoder/Qwen3.8-Flash")
+
+    def test_model_credit_multiplier_is_distinct_from_request_consumption(self):
+        for value, expected in [("0.00x", 0), ("x0.79", 0.79), (0.4, 0.4),
+                                (None, None), (True, None), ("0 credits", None)]:
+            self.assertEqual(server.credit_multiplier(value), expected)
+
+    def test_paid_workbuddy_requires_a_separate_key_and_opt_in(self):
+        with patch.dict(os.environ, {"ARDOR_BRIDGE_WORKBUDDY_ALLOW_PAID": "true"}, clear=True):
+            with self.assertRaisesRegex(server.Failure, "workbuddy_paid_model_not_enabled"):
+                server.workbuddy([], None, lambda: True, "cn/hy4std")
+
     def test_bad_json_and_empty_result(self):
         body = self.body | {"response_format": {"type": "json_object"}}
         for raw, code in (("bad", "invalid_json"), ("  ", "empty_response")):

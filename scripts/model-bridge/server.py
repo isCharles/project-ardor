@@ -37,14 +37,27 @@ def setting(name):
     return value
 
 
-def workbuddy(messages, output_format, _alive):
+def workbuddy_endpoint(key="WORKBUDDY_KEY"):
     url = urlsplit(setting("WORKBUDDY_URL"))
     if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port
             or url.path != "/v1" or url.username or url.query or url.fragment):
         raise Failure("invalid_workbuddy_url", 503)
-    headers = {"Authorization": "Bearer " + setting("WORKBUDDY_KEY"),
+    headers = {"Authorization": "Bearer " + setting(key),
                "Content-Type": "application/json"}
-    body = {"model": WORKBUDDY_MODEL_ID, "messages": messages, "stream": False}
+    return url, headers
+
+
+def workbuddy_paid_enabled():
+    return (os.environ.get("ARDOR_BRIDGE_WORKBUDDY_ALLOW_PAID", "").strip().lower() == "true"
+            and bool(os.environ.get("ARDOR_BRIDGE_WORKBUDDY_PAID_KEY", "").strip()))
+
+
+def workbuddy(messages, output_format, _alive, model=WORKBUDDY_MODEL_ID):
+    if model != WORKBUDDY_MODEL_ID and not workbuddy_paid_enabled():
+        raise Failure("workbuddy_paid_model_not_enabled", 403)
+    key = "WORKBUDDY_KEY" if model == WORKBUDDY_MODEL_ID else "WORKBUDDY_PAID_KEY"
+    url, headers = workbuddy_endpoint(key)
+    body = {"model": model, "messages": messages, "stream": False}
     if output_format:
         body["response_format"] = {"type": "json_object"}
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=90)
@@ -60,13 +73,13 @@ def workbuddy(messages, output_format, _alive):
         data = decode(reply.read(LIMIT + 1))
     finally:
         connection.close()
-    if data.get("model") != WORKBUDDY_MODEL_ID:
+    if data.get("model") != model:
         raise Failure("unexpected_workbuddy_model")
     try:
         choice = data["choices"][0]
         if choice.get("finish_reason") != "stop":
             raise Failure("incomplete_workbuddy_response")
-        return choice["message"]["content"], FREE_MODEL, data.get("usage")
+        return choice["message"]["content"], model.removeprefix("cn/"), data.get("usage")
     except (KeyError, IndexError, TypeError) as exc:
         raise Failure("invalid_workbuddy_response") from exc
 
@@ -237,8 +250,8 @@ def codex_source_usage(alive):
             stop(proc)
 
 
-def codex(messages, output_format, alive):
-    model = setting("CODEX_MODEL")
+def codex(messages, output_format, alive, model=None):
+    model = model or setting("CODEX_MODEL")
     with tempfile.TemporaryDirectory(prefix="ardor-codex-") as cwd:
         proc = spawn_codex(cwd)
         rpc = Rpc(proc, alive)
@@ -257,6 +270,8 @@ def codex(messages, output_format, alive):
             sandbox = thread.get("sandbox", {})
             if sandbox.get("type") != "readOnly" or sandbox.get("networkAccess", False):
                 raise Failure("codex_sandbox_unverified", 503)
+            if thread.get("model") != model:
+                raise Failure("unexpected_codex_model")
             thread_id = thread["thread"]["id"]
             turn = rpc.call("turn/start", {"threadId": thread_id, "input": [
                 {"type": "text", "text": instructions(messages, output_format), "text_elements": []}]})
@@ -294,7 +309,7 @@ def codex(messages, output_format, alive):
             stop(proc)
 
 
-def qoder_container(docker, name):
+def qoder_container(docker, name, image=None):
     network = setting("QODER_DOCKER_NETWORK")
     volume = setting("QODER_DOCKER_AUTH_VOLUME")
     if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", item) for item in (network, volume)):
@@ -320,16 +335,16 @@ def qoder_container(docker, name):
         "--env", "HOME=/tmp", "--env", "QODERCN_CONFIG_DIR=/qoder-auth",
         "--env", "HTTPS_PROXY=" + setting("QODER_DOCKER_PROXY"),
         "--env", "HTTP_PROXY=" + setting("QODER_DOCKER_PROXY"),
-        setting("QODER_DOCKER_IMAGE"),
+        image or setting("QODER_DOCKER_IMAGE"),
     ]
 
 
-def qoder(messages, output_format, alive):
+def qoder(messages, output_format, alive, model=None):
     # The deployment launcher must provide a separately authorized, restricted Qoder identity.
     # It owns the OS isolation and passes these arguments to the pinned Qoder CLI.
     docker = os.environ.get("ARDOR_BRIDGE_QODER_DOCKER_EXE")
     launcher = docker or setting("QODER_ISOLATED_EXE")
-    model = setting("QODER_MODEL")
+    model = model or setting("QODER_MODEL")
     name = "ardor-qoder-request-" + uuid.uuid4().hex
     container = qoder_container(docker, name) if docker else None
     with tempfile.TemporaryDirectory(prefix="ardor-qoder-") as cwd:
@@ -377,6 +392,171 @@ def qoder(messages, output_format, alive):
                         raise Failure("qoder_container_cleanup_failed") from exc
 
 
+MODEL_SUFFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def credit_multiplier(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    match = re.fullmatch(r"[x×]?([0-9]{1,6}(?:\.[0-9]{1,8})?)[x×]?", str(value).strip().lower())
+    return float(match.group(1)) if match else None
+
+
+def workbuddy_catalog(_alive):
+    url, headers = workbuddy_endpoint()
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=8)
+    try:
+        connection.request("GET", "/v1/models?realm=gateway", headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise Failure("workbuddy_catalog_unavailable", 503)
+        body = decode(response.read(LIMIT + 1))
+    finally:
+        connection.close()
+    items = body.get("data")
+    if not isinstance(items, list):
+        raise Failure("invalid_workbuddy_catalog")
+    for item in items:
+        model = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(model, str):
+            continue
+        qualified = model if model.startswith("cn/") else "cn/" + model
+        if MODEL_SUFFIX.fullmatch(qualified.removeprefix("cn/")):
+            free = qualified == WORKBUDDY_MODEL_ID
+            yield {"id": "workbuddy/" + qualified, "name": qualified.removeprefix("cn/"),
+                   "source": "workbuddy", "available": free or workbuddy_paid_enabled(),
+                   "creditMultiplier": credit_multiplier(item.get("credits"))}
+
+
+def codex_catalog(alive):
+    with tempfile.TemporaryDirectory(prefix="ardor-codex-catalog-") as cwd:
+        proc = spawn_codex(cwd)
+        rpc = Rpc(proc, alive)
+        rpc.deadline = time.monotonic() + 12
+        try:
+            rpc.call("initialize", {"clientInfo": {"name": "ardor_model_bridge", "version": "1"},
+                                    "capabilities": {"experimentalApi": True}})
+            rpc.send("initialized", {})
+            if not rpc.call("account/read", {}).get("account"):
+                raise Failure("codex_login_required", 503)
+            cursor = None
+            for _ in range(5):
+                query = {"limit": 100, "includeHidden": False}
+                if cursor is not None:
+                    query["cursor"] = cursor
+                response = rpc.call("model/list", query)
+                for item in response.get("data", []):
+                    model = item.get("model") or item.get("id", "")
+                    if isinstance(model, str) and MODEL_SUFFIX.fullmatch(model):
+                        yield {"id": "codex/" + model, "name": item.get("displayName") or model,
+                               "source": "codex", "available": True,
+                               "routeDefault": model == os.environ.get("ARDOR_BRIDGE_CODEX_MODEL")}
+                cursor = response.get("nextCursor")
+                if not cursor:
+                    break
+        finally:
+            stop(proc)
+
+
+QODER_METADATA = None
+QODER_METADATA_LOCK = threading.Lock()
+
+
+def qoder_catalog_output(alive, image=None):
+    docker = setting("QODER_DOCKER_EXE")
+    name = "ardor-qoder-catalog-" + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="ardor-qoder-catalog-") as cwd:
+        command = qoder_container(docker, name, image)
+        proc = spawn(command if image else command + ["--list-models"], cwd, private_env())
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                check(deadline, alive)
+                try:
+                    text, _ = proc.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.returncode:
+                raise Failure("qoder_catalog_unavailable", 503)
+            return text
+        finally:
+            stop(proc)
+            subprocess.run([docker, "rm", "-f", name], env=private_env(), timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def qoder_metadata(alive):
+    global QODER_METADATA
+    image = setting("QODER_METADATA_IMAGE")
+    with QODER_METADATA_LOCK:
+        if QODER_METADATA and int(time.time() * 1000) - QODER_METADATA["observedAt"] < 60_000:
+            return QODER_METADATA
+        try:
+            data = decode(qoder_catalog_output(alive, image))
+        except Failure as exc:
+            if exc.status == 499:
+                raise
+            data = {}
+        QODER_METADATA = data | {"observedAt": int(time.time() * 1000)}
+        return QODER_METADATA
+
+
+def qoder_option(model, name, available=True, rate=None):
+    return {"id": "qoder/" + model, "name": name, "source": "qoder", "available": available,
+            "routeDefault": model == os.environ.get("ARDOR_BRIDGE_QODER_MODEL"), "creditMultiplier": rate}
+
+
+def qoder_catalog(alive):
+    if os.environ.get("ARDOR_BRIDGE_QODER_METADATA_IMAGE"):
+        try:
+            details = qoder_metadata(alive).get("models") or []
+        except Failure as exc:
+            if exc.status == 499:
+                raise
+            details = []
+        if details:
+            for option in details:
+                model = option.get("id")
+                if isinstance(model, str) and MODEL_SUFFIX.fullmatch(model):
+                    yield qoder_option(model, option.get("name") or model,
+                                       option.get("available") is True, credit_multiplier(option.get("creditMultiplier")))
+            return
+    for line in qoder_catalog_output(alive).splitlines():
+        label = line.strip()
+        if MODEL_SUFFIX.fullmatch(label):
+            yield qoder_option("auto" if label.lower() == "auto" else label, label)
+
+
+CATALOG_LOADERS = {"workbuddy": workbuddy_catalog, "codex": codex_catalog, "qoder": qoder_catalog}
+CATALOG_CACHE = {}
+CATALOG_LOCK = threading.Lock()
+
+
+def local_catalog(alive):
+    models = {}
+    for route, loader in CATALOG_LOADERS.items():
+        with CATALOG_LOCK:
+            snapshot = CATALOG_CACHE.get(route)
+        if snapshot and time.monotonic() - snapshot[0] < 60:
+            options = snapshot[1]
+        else:
+            try:
+                options = list(loader(alive))
+            except Failure as exc:
+                if exc.status == 499:
+                    raise
+                options = snapshot[1] if snapshot else []
+            except (OSError, subprocess.TimeoutExpired):
+                options = snapshot[1] if snapshot else []
+            else:
+                with CATALOG_LOCK:
+                    CATALOG_CACHE[route] = (time.monotonic(), options)
+        for option in options:
+            models[option["id"]] = option
+    return {"object": "list", "data": list(models.values())}
+
+
 ADAPTERS = dict(zip(MODELS, (workbuddy, codex, qoder)))
 
 
@@ -396,9 +576,16 @@ def text_message(message):
 
 
 def complete(body, alive):
-    route = body.get("model")
-    if not isinstance(route, str) or route not in ADAPTERS:
+    choice = body.get("model")
+    if not isinstance(choice, str):
         raise Failure("unknown_model", 404)
+    route, separator, selected_model = choice.partition("/")
+    if route not in ADAPTERS:
+        raise Failure("unknown_model", 404)
+    if separator:
+        suffix = selected_model.removeprefix("cn/") if route == "workbuddy" else selected_model
+        if not MODEL_SUFFIX.fullmatch(suffix) or (route == "workbuddy" and selected_model != "cn/" + suffix):
+            raise Failure("unknown_model", 404)
     raw_messages = body.get("messages")
     if (not isinstance(raw_messages, list) or not raw_messages or body.get("tools")
             or body.get("functions") or body.get("tool_choice") not in (None, "none")):
@@ -408,7 +595,8 @@ def complete(body, alive):
     if not isinstance(fmt, dict) or fmt.get("type") not in (None, "text", "json_object"):
         raise Failure("response_format_not_supported", 400)
     structured = fmt.get("type") == "json_object"
-    text, model, tokens = ADAPTERS[route](messages, structured, alive)
+    args = (messages, structured, alive)
+    text, model, tokens = ADAPTERS[route](*args, selected_model) if separator else ADAPTERS[route](*args)
     if not isinstance(text, str) or not text.strip():
         raise Failure("empty_response")
     if structured:
@@ -490,7 +678,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length)
 
     def do_GET(self):
-        if self.path != "/v1/ardor/codex-usage":
+        if self.path not in ("/v1/ardor/codex-usage", "/v1/ardor/qoder-usage", "/v1/models"):
             self.send_json(404, {"error": {"code": "not_found"}})
             return
         supplied = self.headers.get("Authorization", "").encode()
@@ -501,7 +689,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": {"code": "bridge_busy"}})
             return
         try:
-            self.send_json(200, codex_source_usage(self.alive))
+            if self.path == "/v1/models":
+                data = local_catalog(self.alive)
+            elif self.path == "/v1/ardor/qoder-usage":
+                result = qoder_metadata(self.alive)
+                data = {"source": "qoder", "windows": [], "creditBuckets": result.get("creditBuckets") or [],
+                        "observedAt": result["observedAt"]}
+            else:
+                data = codex_source_usage(self.alive)
+            self.send_json(200, data)
         except (BrokenPipeError, ConnectionResetError):
             return
         except Failure as exc:
@@ -525,8 +721,8 @@ class Handler(BaseHTTPRequestHandler):
             except Failure as exc:
                 raise Failure(exc.code, 400) from exc
             model = body.get("model")
-            if isinstance(model, str) and model in MODELS:
-                route = model
+            if isinstance(model, str) and model.partition("/")[0] in MODELS:
+                route = model.partition("/")[0]
             if not self.server.capacity.acquire(blocking=False):
                 raise Failure("bridge_busy", 429)
             try:

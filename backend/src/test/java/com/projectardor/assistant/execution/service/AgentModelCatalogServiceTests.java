@@ -21,8 +21,59 @@ import com.projectardor.platform.model.integrations.service.AuxiliaryApiConfigSe
 import com.projectardor.platform.model.llm.domain.LlmProvider;
 import com.projectardor.platform.model.llm.service.LlmConfigService;
 import com.projectardor.platform.model.llm.service.LlmModelDiscoveryService;
+import com.projectardor.platform.model.llm.service.LocalBridgeUsageService;
+import com.projectardor.platform.model.llm.service.LocalBridgeUsageService.SourceModel;
 
 class AgentModelCatalogServiceTests {
+
+    @Test
+    void readsProviderCatalogWhenRouteDefaultIsOmitted() {
+        var mapper = new tools.jackson.databind.ObjectMapper();
+        var response = mapper.readValue("""
+                {"object":"list","data":[{"id":"workbuddy/cn/hy4flash-free","name":"HY4 Flash Free",
+                 "source":"workbuddy","available":true,"creditMultiplier":0}]}
+                """, LocalBridgeUsageService.ModelList.class);
+        assertThat(response.data()).containsExactly(
+                new SourceModel("workbuddy/cn/hy4flash-free", "HY4 Flash Free", "workbuddy", true, 0.0, null));
+    }
+
+    @Test
+    void sharesTheFreeChatDefaultAndResolvesExactAdvertisedModelIds() {
+        UUID user = UUID.randomUUID();
+        var llm = mock(LlmConfigService.class);
+        var auxiliary = mock(AuxiliaryApiConfigService.class);
+        var discovery = mock(LlmModelDiscoveryService.class);
+        var bridge = mock(LocalBridgeUsageService.class);
+        var shared = new LlmConfigService.LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                "http://127.0.0.1:18767/v1", "workbuddy/cn/hy4flash-free", "bridge-token");
+        var configured = new LlmConfigService.LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                "https://api.deepseek.com/v1", "deepseek-v4-flash", "configured-token");
+        when(llm.sharedChatBridge()).thenReturn(Optional.of(shared));
+        when(llm.getRuntimeConfig(user)).thenReturn(configured);
+        when(llm.localBridgeChatEnabled(any(), anyString())).thenReturn(true);
+        when(bridge.models(shared)).thenReturn(List.of(
+                new SourceModel(shared.model(), "HY4 Flash Free", "workbuddy", true, 0.0, false),
+                new SourceModel("workbuddy/cn/hy4std", "HY4 Standard", "workbuddy", false, 0.79, false),
+                new SourceModel("codex/gpt-6.2-sol", "GPT-6.2 Sol", "codex", true, null, true),
+                new SourceModel("qoder/Qwen4-Max", "Qwen4-Max", "qoder", true, null, true),
+                new SourceModel("qoder/Qwen3.8-Flash", "Qwen3.8-Flash", "qoder", true, null, false)));
+        var catalog = new AgentModelCatalogService(llm, auxiliary, discovery, null, bridge);
+        var options = catalog.options(user);
+        assertThat(options.getFirst().free()).isTrue();
+        assertThat(options.getFirst().creditMultiplier()).isEqualTo(0.0);
+        assertThat(options).anyMatch(option -> Double.valueOf(0.79).equals(option.creditMultiplier()));
+        assertThat(options).filteredOn(AgentModelCatalogService.Option::free).hasSize(1);
+        assertThat(options).filteredOn(o -> "qoder".equals(o.source()))
+                .extracting(AgentModelCatalogService.Option::id)
+                .containsExactly("LOCAL:qoder/Qwen4-Max", "LOCAL:qoder/Qwen3.8-Flash");
+        assertThat(catalog.resolve(user, null).config()).isEqualTo(shared);
+        assertThat(catalog.resolve(user, "CONFIGURED_PRIMARY").config()).isEqualTo(configured);
+        assertThat(catalog.resolve(user, "LOCAL:qoder/Qwen4-Max").config().model()).isEqualTo("qoder/Qwen4-Max");
+        assertThatThrownBy(() -> catalog.resolve(user, "LOCAL:qoder/invented-model"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> catalog.resolve(user, "LOCAL:workbuddy/cn/hy4std"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void exposesPrimaryAndEveryRelayModelWithoutLeakingKeys() {
@@ -77,8 +128,8 @@ class AgentModelCatalogServiceTests {
         var catalog = new AgentModelCatalogService(llm, auxiliary, discovery);
         assertThat(catalog.options(localUser)).filteredOn(AgentModelCatalogService.Option::textOnly)
                 .extracting(AgentModelCatalogService.Option::label).containsExactly(
-                        "WorkBuddy HY4 Flash Free", "Codex", "Qoder");
-        assertThat(catalog.options(localUser)).anyMatch(o -> o.id().equals("LOCAL:qoder") && !o.available());
+                        "WorkBuddy HY4 Flash Free");
+        assertThat(catalog.options(localUser)).noneMatch(o -> o.id().startsWith("LOCAL:"));
         assertThat(catalog.resolve(localUser, "LOCAL:codex").config())
                 .isEqualTo(new LlmConfigService.LlmRuntimeConfig(local.provider(), local.baseUrl(), "codex", local.apiKey()));
         assertThatThrownBy(() -> catalog.resolve(localUser, "LOCAL:qoder"))

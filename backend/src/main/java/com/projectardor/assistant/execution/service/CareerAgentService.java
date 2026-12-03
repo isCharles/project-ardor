@@ -298,7 +298,9 @@ public class CareerAgentService {
                 throw new IllegalStateException("Agent 正在处理上一条消息，请稍后再发送");
             }
             acquired = true;
-            var runtimeConfig = modelCatalog.resolve(userId, modelChoice).config();
+            var runtimeConfig = hiddenUserMessage && llmConfigService.sharedChatBridge().isPresent()
+                    ? llmConfigService.getRuntimeConfig(userId)
+                    : modelCatalog.resolve(userId, modelChoice).config();
             boolean textOnly = LlmConfigService.isLocalBridge(runtimeConfig);
             if (!imageIds.isEmpty()) AgentImageModelPolicy.requireSupport(runtimeConfig);
             List<Content> userContents = imageIds.isEmpty() ? List.of(TextContent.from(agentInput))

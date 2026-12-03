@@ -11,51 +11,51 @@ import { api } from "@/lib/api";
 
 type Depth = "AUTO" | "QUICK" | "STANDARD" | "DEEP";
 export type ReasoningLevel = { value: Depth; label: string };
-export type ModelOption = { id: string; label: string; provider: string; available: boolean; nativeControl: boolean; imageInput?: boolean; textOnly?: boolean; source?: string; reasoningLevels?: ReasoningLevel[]; description?: string; visible?: boolean; thinkingEffort?: Depth; contextWindowTokens?: number | null; settingsKey?: string };
-type CodexUsage = { observedAt: number; windows: { remainingPercent: number; windowMinutes: number; resetsAt: number | null }[] };
+export type ModelOption = { id: string; label: string; provider: string; available: boolean; nativeControl: boolean; imageInput?: boolean; textOnly?: boolean; source?: string; free?: boolean; creditMultiplier?: number | null; tokenRate?: { input: number; cachedInput: number; output: number } | null; reasoningLevels?: ReasoningLevel[]; visible?: boolean; thinkingEffort?: Depth; contextWindowTokens?: number | null; settingsKey?: string };
+type SourceUsage = {
+  windows?: { remainingPercent: number; windowMinutes: number; resetsAt: number | null }[];
+  creditBuckets?: { kind: string; remaining: number; total: number | null }[];
+};
 const levelLabels: Record<Depth, string> = { AUTO: "Auto", QUICK: "Low", STANDARD: "High", DEEP: "Max" };
 
 /**
  * Model picker in the composer. Thinking effort and context window live in the
  * per-model settings dialog so the popover stays a pure model list.
  */
-export function ReasoningControl({ value, disabled, nativeControl, models = [], model, onModelChange, onManageModels, onOpenChange }: {
+export function ReasoningControl({ value, disabled, nativeControl, models = [], model, onModelChange, onManageModels }: {
   value: Depth; disabled: boolean; nativeControl: boolean;
   models?: ModelOption[]; model?: string; onModelChange?: (model: string) => void;
   onManageModels?: () => void;
-  onOpenChange?: (open: boolean) => void;
 }) {
   const { locale, t } = useLocale();
   const [open, setOpen] = useState(false);
-  const [codexUsage, setCodexUsage] = useState<CodexUsage | null>(null);
+  const [sourceUsage, setSourceUsage] = useState<Record<string, SourceUsage>>({});
   const observedAt = useRef(0);
   const [position, setPosition] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
   const popup = useRef<HTMLDivElement>(null);
   const ref = useDismiss<HTMLDivElement>(open, () => setOpen(false), popup);
-  useEffect(() => {
-    onOpenChange?.(open);
-  }, [open, onOpenChange]);
   useEffect(() => {
     if (!open) return;
     const close = () => setOpen(false);
     window.addEventListener("resize", close);
     return () => window.removeEventListener("resize", close);
   }, [open]);
-  const showCodexUsage = models.some((item) => item.source === "codex" && item.visible !== false && item.available);
+  const showSourceUsage = models.some((item) => (item.source === "codex" || item.source === "qoder")
+    && item.visible !== false && item.available);
   useEffect(() => {
-    if (!open || !showCodexUsage || Date.now() - observedAt.current < 30_000) return;
+    if (!open || !showSourceUsage || Date.now() - observedAt.current < 30_000) return;
     const controller = new AbortController();
-    void api<{ codex?: CodexUsage }>("/api/agent/models/source-usage", { signal: controller.signal })
+    void api<Record<string, SourceUsage>>("/api/agent/models/source-usage", { signal: controller.signal })
       .then((result) => {
         if (controller.signal.aborted) return;
         observedAt.current = Date.now();
-        setCodexUsage(result.codex ?? null);
+        setSourceUsage(result);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setCodexUsage(null);
+        if (!controller.signal.aborted) setSourceUsage({});
       });
     return () => controller.abort();
-  }, [open, showCodexUsage]);
+  }, [open, showSourceUsage]);
 
   const visibleModels = models.filter((item) => item.visible !== false);
   const groupedModels = new Map<string, ModelOption[]>();
@@ -72,6 +72,7 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
     codex: "Codex",
     qoder: "Qoder",
   };
+  const hasLocalUsage = (source: string) => ["workbuddy", "codex", "qoder"].includes(source);
   const selected = visibleModels.find((item) => item.id === model) ?? visibleModels[0];
   const currentLabel = levelLabels[value];
   return <div ref={ref} className="relative min-w-0">
@@ -91,8 +92,8 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
         {[...groupedModels].map(([source, items]) => <section key={source} aria-label={sourceLabels[source] ?? source}>
           <div className="flex items-center justify-between gap-2 px-2.5 pb-1 pt-0.5 text-[10px] text-stone-500">
             <h3 className="font-semibold">{sourceLabels[source] ?? source}</h3>
-            {source === "codex" && showCodexUsage && codexUsage?.windows.length ? <span className="flex flex-wrap justify-end gap-x-2 tabular-nums">
-              {codexUsage.windows.map((window, index) => {
+            {sourceUsage[source]?.windows?.length ? <span className="flex flex-wrap justify-end gap-x-2 tabular-nums">
+              {sourceUsage[source].windows.map((window, index) => {
                 const minutes = window.windowMinutes;
                 const period = minutes % 1440 === 0 ? t(`${minutes / 1440}d`, `${minutes / 1440} 天`)
                   : minutes % 60 === 0 ? t(`${minutes / 60}h`, `${minutes / 60} 小时`)
@@ -102,7 +103,16 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
                   {t(`${period} ${Math.round(window.remainingPercent)}% left`, `${period} 剩余 ${Math.round(window.remainingPercent)}%`)}
                 </span>;
               })}
-            </span> : null}
+            </span> : sourceUsage[source]?.creditBuckets?.length ? <span className="flex flex-wrap justify-end gap-x-2 tabular-nums">
+              {sourceUsage[source].creditBuckets.map(({ kind, remaining, total }) => {
+                const label = kind === "plan" ? t("Plan", "套餐") : kind === "addon" ? t("Add-on", "加购") : t("Org", "组织");
+                const left = remaining.toLocaleString(locale, { maximumFractionDigits: 2 });
+                const capacity = total?.toLocaleString(locale, { maximumFractionDigits: 2 });
+                return <span key={kind} title={t(`${label} credits left`, `${label}剩余积分`)}>
+                  {label} {left}{capacity ? ` / ${capacity}` : ""}
+                </span>;
+              })}
+            </span> : hasLocalUsage(source) ? <span>{t("Quota unavailable", "额度未知")}</span> : null}
           </div>
           <div className="space-y-1">
             {items.map((item) => <button
@@ -118,9 +128,17 @@ export function ReasoningControl({ value, disabled, nativeControl, models = [], 
                 <span className="block truncate text-xs font-medium text-stone-800" title={item.label}>{modelDisplayName(item.label)}</span>
                 {!item.available ? <span className="block truncate text-[10px] text-stone-400">{t("Not configured", "未配置")}</span>
                   : item.textOnly ? <span className="block truncate text-[10px] text-stone-400">{t("Text chat", "文本对话")}</span>
-                  : item.description ? <span className="block truncate text-[10px] text-stone-400" title={item.description}>{item.description}</span> : null}
+                  : null}
               </span>
-              {source === "workbuddy" && item.available && <span className="shrink-0 text-[10px] tabular-nums text-stone-500">{t("0 credits", "0 积分")}</span>}
+              {hasLocalUsage(source) && <span className="shrink-0 text-[10px] tabular-nums text-stone-500">
+                {typeof item.creditMultiplier === "number"
+                  ? item.creditMultiplier.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 3 }) + "×"
+                  : item.tokenRate ? <span title={t("Standard credits per 1M tokens · input / cached input / output",
+                    "标准速度积分费率 / 百万 Token · 输入 / 缓存输入 / 输出")}>
+                    {[item.tokenRate.input, item.tokenRate.cachedInput, item.tokenRate.output]
+                      .map((rate) => rate.toLocaleString(locale)).join(" / ")}
+                  </span> : t("Rate unavailable", "费率未知")}
+              </span>}
               {item.id === selected?.id && <Check className="size-3.5 shrink-0 text-violet-600" />}
             </button>)}
           </div>

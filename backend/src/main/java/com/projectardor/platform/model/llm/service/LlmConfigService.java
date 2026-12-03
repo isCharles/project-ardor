@@ -2,6 +2,7 @@ package com.projectardor.platform.model.llm.service;
 
 import java.util.UUID;
 import java.util.Locale;
+import java.util.Optional;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,6 +28,9 @@ public class LlmConfigService {
 
     @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-chat-models:workbuddy}")
     private java.util.Set<String> localBridgeChatModels = java.util.Set.of("workbuddy");
+
+    @org.springframework.beans.factory.annotation.Value("${app.model.local-bridge-shared-token:}")
+    private String sharedChatToken = "";
 
     private final LlmProviderConfigRepository repository;
     private final ApiKeyCipher cipher;
@@ -146,14 +150,25 @@ public class LlmConfigService {
         repository.deleteByUserId(userId);
     }
 
+    public Optional<LlmRuntimeConfig> sharedChatBridge() {
+        if (sharedChatToken.isBlank() || !localBridgeChatModels.contains("workbuddy")) return Optional.empty();
+        String model = "workbuddy/cn/hy4flash-free";
+        return Optional.of(new LlmRuntimeConfig(LlmProvider.OPENAI_COMPATIBLE,
+                runtimeBaseUrl(LlmProvider.OPENAI_COMPATIBLE, LOCAL_SELECTOR, model), model, sharedChatToken));
+    }
+
+    public boolean isConfiguredLocalBridge(LlmRuntimeConfig config) {
+        return isLocalBridge(config) && config.baseUrl().equals(localBridgeUrl);
+    }
+
     public boolean localBridgeChatEnabled(LlmRuntimeConfig config, String model) {
-        return isLocalBridge(config) && config.baseUrl().equals(localBridgeUrl)
-                && LOCAL_MODELS.contains(model) && localBridgeChatModels.contains(model);
+        return isConfiguredLocalBridge(config)
+                && localModelSource(model) != null && localBridgeChatModels.contains(localModelSource(model));
     }
 
     private String runtimeBaseUrl(LlmProvider provider, String raw, String model) {
         if (raw == null || !LOCAL_SELECTOR.equals(raw.strip())) return normalizeBaseUrl(raw);
-        if (provider != LlmProvider.OPENAI_COMPATIBLE || !LOCAL_MODELS.contains(model) || localBridgeUrl.isBlank()) {
+        if (provider != LlmProvider.OPENAI_COMPATIBLE || localModelSource(model) == null || localBridgeUrl.isBlank()) {
             throw new IllegalArgumentException("Local model route is unavailable");
         }
         var uri = java.net.URI.create(localBridgeUrl);
@@ -167,9 +182,24 @@ public class LlmConfigService {
     }
 
     public static boolean isLocalBridge(LlmRuntimeConfig config) {
-        if (config.provider() != LlmProvider.OPENAI_COMPATIBLE || !LOCAL_MODELS.contains(config.model())) return false;
+        if (config.provider() != LlmProvider.OPENAI_COMPATIBLE || localModelSource(config.model()) == null) return false;
         String host = java.net.URI.create(config.baseUrl()).getHost();
         return "127.0.0.1".equals(host) || "host.docker.internal".equals(host);
+    }
+
+    public static String localModelSource(String model) {
+        if (model == null) return null;
+        if (LOCAL_MODELS.contains(model)) return model;
+        int separator = model.indexOf('/');
+        if (separator < 1) return null;
+        String route = model.substring(0, separator);
+        String modelId = model.substring(separator + 1);
+        if (!LOCAL_MODELS.contains(route)) return null;
+        if (route.equals("workbuddy")) {
+            if (!modelId.startsWith("cn/")) return null;
+            modelId = modelId.substring(3);
+        }
+        return modelId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") ? route : null;
     }
 
     private String normalizeBaseUrl(String rawBaseUrl) {
